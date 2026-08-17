@@ -1,9 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
-  cacheComponents: true,
-  partialPrefetching: true,
+  // This app renders per-user, DB-backed state everywhere, so we opt out of
+  // Next 16's cache-by-default model and control caching explicitly instead.
   turbopack: {
     rules: {
       "*.css": {
