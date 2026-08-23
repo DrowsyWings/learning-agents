@@ -1,0 +1,209 @@
+## Intuitive explanation
+
+A plan ([[s4-m3-l1]]) survives contact with reality only if the agent can keep it on track over many
+steps. **Long-horizon execution** is where agents are most fragile: a task with 30 steps, each 95%
+reliable, succeeds end-to-end barely more than one time in five ([[s3-m3-l2]]). Errors are not the
+exception on long tasks — they're the expectation. So the engineering question flips from "how do I
+avoid errors?" to "how do I **detect and recover** from them cheaply, and **bound the cost** so a hard
+task doesn't run away?"
+
+The mental model: executing a long plan is a control loop with three jobs running continuously —
+**track** progress against the plan, **recover** when a step fails (retry, then replan), and **budget**
+so the whole endeavor stays affordable. An agent that does these three things is the difference between
+a demo that works once and a system you can leave running.
+
+## Technical deep dive
+
+**Progress tracking.** Maintain explicit state: which subtasks are done, which is current, and the
+outputs so far ([[s3-m1-l2]]). Each completed subtask should pass its verifiable check ([[s4-m3-l1]])
+before you advance — otherwise "progress" is an illusion and errors compound silently.
+
+**Failure recovery — a ladder of increasing cost:**
+
+1. **Retry** — transient failures (a flaky tool, a timeout) often pass on a second attempt. Cheapest
+   first response; cap the retries.
+2. **Replan** — if retries don't help, the *plan* may be wrong given what you've learned. Regenerate
+   the remaining subtasks from the current state.
+3. **Escalate / abort** — if replanning can't find a path (a required capability is simply missing),
+   stop gracefully and report *why*, with the partial results.
+
+```mermaid
+flowchart TB
+  S["execute next subtask"] --> C{"passed its check?"}
+  C -->|yes| N{"more steps?"}
+  N -->|yes| S
+  N -->|no| DONE["success"]
+  C -->|no| R{"retries left?"}
+  R -->|yes| S
+  R -->|no| RP{"replan possible?"}
+  RP -->|yes| S
+  RP -->|no| AB["abort: report failure + partial results"]
+```
+
+**Cost bounding.** Over long horizons, cost is the silent killer — every step is model calls plus tool
+calls, and a stuck agent burns budget fast. Impose a hard ceiling on total steps/tokens/dollars
+([[s3-m3-l2]], [[s2-m3-l3]]); when it trips, terminate and return the best partial result. Checkpoint
+state so a long run can resume instead of restarting from zero.
+
+<Callout variant="warning" title="Retry before you replan, replan before you abort">
+Order recovery by cost. Retrying is cheap and fixes transient failures; replanning is expensive but
+fixes a wrong plan; aborting preserves what you have when neither works. Jumping straight to replan on
+every hiccup wastes money; never replanning makes the agent brittle.
+</Callout>
+
+## Mathematical foundations
+
+**Why long horizons are hard (compounding).** With independent per-step success $p$ over $n$ steps,
+end-to-end success is $p^{\,n}$. At $p=0.95$, $n=30$ gives $0.95^{30}\approx 0.21$. Recovery changes the
+effective per-step success: if a failed step is retried up to $k$ times and each independent attempt
+succeeds with probability $p$, the step succeeds with probability
+$$ 1-(1-p)^{\,k+1}, $$
+which for $p=0.95,\,k=2$ is $1-0.05^3 = 0.999875$. Substituting that back as the effective per-step
+rate turns $0.95^{30}\approx 0.21$ into $0.999875^{30}\approx 0.996$ — recovery is what makes long
+horizons viable at all. **Why bound cost.** Expected cost is
+$\mathbb{E}[\text{steps}]\times c_{\text{step}}$; without a ceiling a stuck or thrashing agent makes
+$\mathbb{E}[\text{steps}]$ unbounded, so a hard cap $T_{\max}$ converts a possibly-divergent cost into a
+known worst case $T_{\max}\cdot c_{\text{step}}$.
+
+## Hands-on implementation
+
+A long-horizon executor that tracks progress, retries a transiently-failing step, and enforces a cost
+budget. The mock environment fails one step on its first attempt and succeeds on retry — exactly the
+transient failure recovery is built for.
+
+<CodeTutorial
+  title="Long-horizon execution with retry and a cost budget"
+  exerciseId="long-horizon"
+  language="python"
+  setup={`# No dependencies — a mock environment with one transient failure.`}
+  starter={`PLAN = ["fetch", "parse", "transform", "upload"]
+
+class Env:
+    """'transform' fails on its first attempt, succeeds on retry; others always succeed."""
+    def __init__(self):
+        self.attempts = {}
+    def run(self, step):
+        self.attempts[step] = self.attempts.get(step, 0) + 1
+        if step == "transform" and self.attempts[step] == 1:
+            return False
+        return True
+
+def execute(plan, env, max_retries=2, budget=10):
+    done, cost = [], 0
+    for step in plan:
+        # TODO: try the step up to (1 + max_retries) times.
+        #   - each attempt costs 1; stop early if cost >= budget (return "stopped: budget")
+        #   - on success, record the step and move on
+        #   - if all attempts fail, return a failure status for this step
+        raise NotImplementedError
+    return {"status": "success", "done": done, "cost": cost}
+
+print(execute(PLAN, Env()))`}
+  solution={`PLAN = ["fetch", "parse", "transform", "upload"]
+
+class Env:
+    def __init__(self):
+        self.attempts = {}
+    def run(self, step):
+        self.attempts[step] = self.attempts.get(step, 0) + 1
+        if step == "transform" and self.attempts[step] == 1:
+            return False
+        return True
+
+def execute(plan, env, max_retries=2, budget=10):
+    done, cost = [], 0
+    for step in plan:
+        for attempt in range(1 + max_retries):
+            if cost >= budget:
+                return {"status": "stopped: budget", "done": done, "cost": cost}
+            cost += 1
+            if env.run(step):
+                done.append(step)
+                break
+        else:
+            return {"status": "failure: step " + step, "done": done, "cost": cost}
+    return {"status": "success", "done": done, "cost": cost}
+
+print(execute(PLAN, Env()))`}
+  expectedOutput={`{'status': 'success', 'done': ['fetch', 'parse', 'transform', 'upload'], 'cost': 5}`}
+>
+Three steps succeed first try (3 units); `transform` fails once then succeeds on retry (2 units) — total
+cost 5, and the whole plan completes. The retry absorbed the transient failure without replanning or
+aborting, and the budget check (never tripped here) guarantees the loop can't run away. Add a replan
+branch where the `else` fires, and checkpoint `done`/`cost`, and this is production long-horizon
+execution.
+</CodeTutorial>
+
+## Real-world applications
+
+Long-horizon reliability is the frontier of agent engineering: coding agents that run for hundreds of
+steps, research agents that synthesize dozens of sources, and skill-learning agents like Voyager that
+accumulate capabilities over long runs all live or die on progress tracking, recovery, and cost bounds.
+Production platforms ([[s10-m1-l1]]) add checkpointing, observability of *why* runs end, and
+human-in-the-loop escalation for the abort case. The compounding math here is the quantitative argument
+for everything in Stage 10 — and for keeping agents' horizons as short as the task allows
+([[s3-m3-l1]] decomposition shortens each worker's horizon).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Voyager: An Open-Ended Embodied Agent with Large Language Models" source="Wang et al., 2023 (arXiv)" url="https://arxiv.org/abs/2305.16291">
+    A long-horizon agent that plans, executes, and recovers over extended runs while accumulating a
+    skill library — long-horizon execution at scale.
+  </Resource>
+  <Resource kind="paper" title="Reflexion: Language Agents with Verbal Reinforcement Learning" source="Shinn et al., 2023 (arXiv)" url="https://arxiv.org/abs/2303.11366">
+    Recovering from failures by reflecting on them and carrying the lesson forward across attempts.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="hard" required={true} hints={["Step success with k retries = 1−(1−p)^(k+1).", "Raise that to the n-th power."]} solution={"Without recovery, end-to-end success over n independent steps is p^n; at p=0.95, n=30 that's 0.95^30 ≈ 0.21. With up to k retries per step and each independent attempt succeeding with probability p, a step succeeds unless all k+1 attempts fail, i.e. with probability 1−(1−p)^(k+1). For p=0.95, k=2 that's 1−0.05^3 = 0.999875. Using this as the effective per-step success rate, end-to-end success becomes 0.999875^30 ≈ 0.996. So retrying transient failures lifts a barely-viable 21% success rate to ~99.6% — recovery, not raw per-step reliability, is what makes long horizons feasible. (This assumes failures are independent and retryable; correlated or permanent failures need replanning instead.)"}>
+For a 30-step task with per-step success $p=0.95$, compute end-to-end success without recovery, then
+with up to 2 retries per step, and explain what the comparison shows.
+</Exercise>
+
+<Exercise kind="architecture" difficulty="medium" hints={["Order recovery by cost.", "What does each level fix?"]} solution={"Order recovery responses from cheapest to most expensive: (1) Retry — re-attempt the failed step (cap the retries); cheapest, and it fixes transient failures like a flaky tool or a timeout. (2) Replan — if retries don't help, the plan itself is likely wrong given what's been learned, so regenerate the remaining subtasks from the current state; more expensive but fixes a bad plan. (3) Escalate/abort — if replanning can't find a viable path (a required capability is missing), stop gracefully and report why, returning partial results (optionally handing off to a human). You order them this way because retrying is cheap and resolves the most common (transient) failures, so trying it first avoids the cost of replanning on every hiccup; replanning before aborting avoids giving up on recoverable situations; and aborting last preserves whatever has been accomplished when nothing else works. Always wrap this in a hard cost/step budget so the whole process can't run away."}>
+Describe the three-level failure-recovery ladder for a long-horizon agent and justify the order.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s4-m3-l2-quiz"
+  questions={[
+    {
+      prompt: "Why are long-horizon tasks especially fragile?",
+      options: [
+        "LLMs can't call tools many times",
+        "Per-step error compounds — p^n shrinks fast, so a 30-step task at 95%/step succeeds only ~21% of the time",
+        "Context windows are always too small",
+        "Discounting makes rewards zero",
+      ],
+      answer: 1,
+      explanation: "Independent per-step success multiplies; 0.95^30 ≈ 0.21, so recovery is essential, not optional.",
+    },
+    {
+      prompt: "The correct order for failure recovery, cheapest first, is:",
+      options: [
+        "Abort, then replan, then retry",
+        "Retry (transient), then replan (wrong plan), then escalate/abort",
+        "Replan on every single failure",
+        "Always abort immediately",
+      ],
+      answer: 1,
+      explanation: "Retry fixes transient faults cheaply; replan fixes a wrong plan; abort preserves partial results when neither works.",
+    },
+    {
+      prompt: "A hard total-cost budget on a long run primarily:",
+      options: [
+        "Improves model accuracy",
+        "Bounds the worst-case cost at T_max·c_step so a stuck or thrashing agent can't run away",
+        "Removes the need for retries",
+        "Makes the plan a DAG",
+      ],
+      answer: 1,
+      explanation: "Without a ceiling, expected steps can diverge; the cap converts possibly-unbounded cost into a known maximum.",
+    },
+  ]}
+/>

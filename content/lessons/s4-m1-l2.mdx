@@ -1,0 +1,189 @@
+## Intuitive explanation
+
+A\* ([[s4-m1-l1]]) works when you can evaluate states cheaply and the branching is modest. But in Go,
+chess, or any decision tree where each state has dozens of moves and games run hundreds of moves deep,
+the state space is astronomically large — you can't enumerate it. **Monte Carlo Tree Search (MCTS)** is
+the answer: instead of exhaustively searching, it *samples*. It plays out many random-ish games from
+the current state, keeps statistics on which moves tend to win, and gradually focuses its sampling on
+the promising ones.
+
+The genius of MCTS is how it balances **exploration** (try moves we haven't sampled much — they might
+be great) against **exploitation** (play more of what's already winning). It spends its limited
+simulations where they matter and builds an asymmetric tree, deep along strong lines and shallow
+elsewhere. This is the search algorithm behind AlphaGo, and the same explore/exploit math (UCB)
+recurs throughout decision-making and RL.
+
+## Technical deep dive
+
+MCTS repeats four phases, growing a partial tree of statistics:
+
+1. **Selection** — from the root, descend by repeatedly picking the child with the best **UCT** score
+   (below) until you reach a node with unexpanded children.
+2. **Expansion** — add one (or more) new child nodes for untried moves.
+3. **Simulation (rollout)** — from the new node, play out to a terminal state using a fast default
+   policy (often random) and record the outcome (win/loss).
+4. **Backpropagation** — walk back up the path, incrementing each node's visit count and win count by
+   the rollout result.
+
+```mermaid
+flowchart LR
+  R["root"] --> SEL["1. Selection<br/>(descend by UCT)"]
+  SEL --> EXP["2. Expansion<br/>(add a child)"]
+  EXP --> SIM["3. Simulation<br/>(random rollout to end)"]
+  SIM --> BP["4. Backprop<br/>(update visits/wins up the path)"]
+  BP --> R
+```
+
+After a budget of iterations, pick the root's **most-visited** child as the move (robust to noise in
+win rates). Crucially, more simulations → better estimates, so MCTS is an *anytime* algorithm: stop
+whenever the compute budget runs out and take the best move so far.
+
+<Callout variant="key" title="Why most-visited, not highest win-rate?">
+The final move choice uses visit count, not raw win rate. A child visited thousands of times has a
+statistically reliable estimate; a child with a 100% win rate over 2 visits is noise. Visit count
+reflects how much MCTS trusted a move <em>and</em> how good it found it.
+</Callout>
+
+## Mathematical foundations
+
+Selection treats each node's children as a **multi-armed bandit** and applies **UCB1**, giving the
+**UCT** (Upper Confidence bounds applied to Trees) score for a child:
+$$ \text{UCT} = \underbrace{\frac{w_i}{n_i}}_{\text{exploitation}} \;+\; \underbrace{c\sqrt{\frac{\ln N}{n_i}}}_{\text{exploration}}, $$
+where $w_i$ and $n_i$ are the child's wins and visits, $N$ is the parent's visits, and $c$ is the
+exploration constant (often $\sqrt{2}\approx 1.41$). The first term favors moves with a high win rate;
+the second is large for rarely-visited children (small $n_i$) and shrinks as they're sampled. The
+$\sqrt{\ln N / n_i}$ form comes from a Hoeffding concentration bound: it's an upper confidence bound on
+the true value of the arm, so selecting the max-UCT child is **optimism under uncertainty**. As
+$N\to\infty$ every arm is sampled infinitely often but the best arm dominates, and UCT's regret grows
+only logarithmically in $N$.
+
+## Hands-on implementation
+
+The heart of MCTS is the selection rule. Here we compute UCT for a parent's children and pick one —
+watch the exploration term override a middling win rate for an under-sampled node, which is exactly
+how MCTS avoids prematurely dismissing a move.
+
+<CodeTutorial
+  title="UCT selection: the explore/exploit trade (NumPy-free)"
+  exerciseId="uct-select"
+  language="python"
+  setup={`# No dependencies — math is in the standard library.`}
+  starter={`import math
+
+C = 1.41  # exploration constant (~sqrt 2)
+
+# children: name -> (wins, visits). The parent has been visited 15 times.
+children = {"A": (7, 10), "B": (3, 4), "C": (0, 1)}
+parent_visits = 15
+
+def uct(wins, visits, parent_visits, c=C):
+    # TODO: return exploitation (wins/visits) + exploration (c * sqrt(ln(parent_visits)/visits))
+    raise NotImplementedError
+
+# score every child, print win rate + UCT, then select the max-UCT child.
+# TODO: build the scored dict and pick the best child.
+raise NotImplementedError`}
+  solution={`import math
+
+C = 1.41
+
+children = {"A": (7, 10), "B": (3, 4), "C": (0, 1)}
+parent_visits = 15
+
+def uct(wins, visits, parent_visits, c=C):
+    exploit = wins / visits
+    explore = c * math.sqrt(math.log(parent_visits) / visits)
+    return exploit + explore
+
+scored = {name: uct(w, n, parent_visits) for name, (w, n) in children.items()}
+
+for name in ["A", "B", "C"]:
+    w, n = children[name]
+    print("%s: win_rate=%.3f  uct=%.3f" % (name, w / n, scored[name]))
+
+best = max(scored, key=lambda k: scored[k])
+print("select:", best)`}
+  expectedOutput={`A: win_rate=0.700  uct=1.434
+B: win_rate=0.750  uct=1.910
+C: win_rate=0.000  uct=2.320
+select: C`}
+>
+C has the <em>worst</em> win rate (0.0) yet the <em>highest</em> UCT, because it has been tried only
+once — the exploration term insists MCTS sample it more before dismissing it. That is optimism under
+uncertainty in action. As C accumulates visits, its exploration bonus shrinks and the win rate takes
+over; this one rule, applied in the Selection phase, is what makes the four-phase loop converge on
+strong moves.
+</CodeTutorial>
+
+## Real-world applications
+
+MCTS + a neural network for the rollout/evaluation policy is the core of AlphaGo and AlphaZero — the
+network replaces random rollouts with learned value estimates, and MCTS turns those estimates into
+strong play. Beyond games, MCTS plans in robotics and scheduling, and the idea of search over a tree of
+possibilities guided by value estimates reappears in LLM reasoning (tree-of-thoughts style methods,
+[[s11-m2-l1]]) where candidate reasoning steps are explored like game moves. The UCB math here is the
+same explore/exploit foundation you'll meet again in RL ([[s4-m2-l2]]).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Mastering the Game of Go with Deep Neural Networks and Tree Search" source="Silver et al., 2016 (Nature)" url="https://www.nature.com/articles/nature16961">
+    AlphaGo — MCTS guided by policy/value networks; the landmark demonstration of the method at scale.
+  </Resource>
+  <Resource kind="book" title="Reinforcement Learning: An Introduction (Ch. 8.11, MCTS)" source="Sutton & Barto" url="http://incompleteideas.net/book/the-book.html">
+    The free standard RL text; its MCTS section connects the four phases to the bandit/UCB foundations.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Name the four phases in order.", "What does each phase update or produce?"]} solution={"The four MCTS phases, repeated each iteration: (1) Selection — starting from the root, descend the existing tree by repeatedly choosing the child with the highest UCT score until reaching a node with unexpanded children; (2) Expansion — add one (or more) new child nodes for untried moves; (3) Simulation (rollout) — from the new node, play out to a terminal state with a fast default policy (often random) and record the outcome; (4) Backpropagation — walk back up the selected path, incrementing each node's visit count and win count by the rollout result. After the iteration budget is spent, the move played is the root's most-visited child. MCTS is anytime: more iterations give better estimates, and you can stop whenever the budget runs out."}>
+List the four phases of MCTS in order and state what each one does. What is returned as the chosen move
+after the iteration budget is spent?
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["UCT = wins/visits + c·sqrt(ln N / visits).", "A low-visit node has a large exploration term."]} solution={"UCT(child) = w_i/n_i + c·sqrt(ln N / n_i), where w_i, n_i are the child's wins and visits, N the parent's visits, c the exploration constant. The first term (exploitation) rewards a high win rate; the second (exploration) is large when n_i is small and shrinks as the child is visited more. A child with win rate 0 but only 1 visit can have the highest UCT because its exploration term c·sqrt(ln N / 1) dominates — it hasn't been sampled enough to trust its poor record. This is optimism under uncertainty: MCTS gives under-explored moves the benefit of the doubt (an upper confidence bound on their true value) so it won't prematurely discard a move that looks bad only because it was barely tried. As the node accumulates visits, the bonus decays and the empirical win rate takes over."}>
+Write the UCT formula and explain, using it, why a child with win rate 0 but only one visit can be
+selected over a child with a 0.75 win rate.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s4-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "The four phases of MCTS are:",
+      options: [
+        "Encode, attend, decode, sample",
+        "Selection, expansion, simulation, backpropagation",
+        "Fetch, parse, plan, act",
+        "Train, validate, test, deploy",
+      ],
+      answer: 1,
+      explanation: "Descend by UCT, add a node, roll out to a result, then propagate the result up the path.",
+    },
+    {
+      prompt: "In the UCT score, the term c·√(ln N / nᵢ) represents:",
+      options: [
+        "The exploitation (win-rate) term",
+        "The exploration bonus — large for rarely-visited children, shrinking as they're sampled",
+        "The discount factor",
+        "The learning rate",
+      ],
+      answer: 1,
+      explanation: "It's an upper-confidence bonus (optimism under uncertainty) that favors under-sampled moves.",
+    },
+    {
+      prompt: "After its budget, MCTS plays the root child with the highest:",
+      options: [
+        "Raw win rate",
+        "Visit count (a statistically robust signal of trust and quality)",
+        "UCT exploration term",
+        "Depth",
+      ],
+      answer: 1,
+      explanation: "Most-visited is robust to noise; a high win rate over few visits is unreliable.",
+    },
+  ]}
+/>

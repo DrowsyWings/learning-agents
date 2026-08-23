@@ -1,0 +1,218 @@
+## Intuitive explanation
+
+Search ([[s4-m1-l1]]) assumed a known goal and deterministic moves. The real world is **sequential and
+uncertain**: you take an action, you get a reward and land in a new state (maybe not the one you
+intended), and you must keep making good decisions over time. The **Markov Decision Process (MDP)** is
+the mathematical frame for exactly this — it's the formal language of reinforcement learning and the
+decision-theoretic core under every agent that acts over many steps.
+
+The key insight an MDP captures: a good decision isn't about immediate reward, it's about
+**long-term value**. A move that pays nothing now but leads somewhere great can beat a move that pays a
+little now and strands you. The **Bellman equation** is the elegant recursion that makes "value"
+precise — the value of a state is the best immediate reward plus the (discounted) value of where you
+end up. Solve that recursion and you have an optimal policy.
+
+## Technical deep dive
+
+An MDP is the tuple $(S, A, P, R, \gamma)$:
+
+- **$S$** — states. **$A$** — actions.
+- **$P(s' \mid s, a)$** — transition probabilities (where you land). The **Markov property**: this
+  depends only on the current state and action, not the full history.
+- **$R(s, a, s')$** — reward for the transition.
+- **$\gamma \in [0,1)$** — discount factor: how much future reward is worth now. $\gamma$ near 0 =
+  myopic; near 1 = far-sighted.
+
+A **policy** $\pi(a\mid s)$ chooses actions. Its **value function** $V^\pi(s)$ is the expected
+discounted return starting from $s$ and following $\pi$. Solving the MDP means finding the **optimal**
+policy $\pi^\*$ maximizing value from every state.
+
+**Value iteration** computes it by turning the Bellman *optimality* equation into an update and
+iterating to convergence:
+
+```mermaid
+flowchart TB
+  I["initialize V(s) = 0"] --> U["for each s: V(s) ← max over a of  Σ P(s'|s,a)[R + γ V(s')]"]
+  U --> C{"max change < θ?"}
+  C -->|no| U
+  C -->|yes| E["extract greedy policy: π(s)=argmax_a ..."]
+```
+
+**Policy iteration** is the alternative: alternate *policy evaluation* (solve $V^\pi$ for the current
+policy) with *policy improvement* (act greedily w.r.t. $V^\pi$). Both converge to $\pi^\*$; value
+iteration is simpler to code, policy iteration often converges in fewer sweeps.
+
+<Callout variant="key" title="Why discounting?">
+$\gamma<1$ keeps the infinite sum of future rewards finite and expresses a preference for sooner
+rewards. It's also the single knob for how far-sighted an agent is — a surprising amount of agent
+"personality" (patient vs. greedy) is just the choice of $\gamma$.
+</Callout>
+
+## Mathematical foundations
+
+The **Bellman optimality equation** defines the optimal value $V^\*$ self-consistently:
+$$ V^\*(s) = \max_{a} \sum_{s'} P(s'\mid s,a)\,\big[\,R(s,a,s') + \gamma\, V^\*(s')\,\big]. $$
+Read it as: the value of acting optimally from $s$ is the best action's expected (immediate reward +
+discounted value of the next state). The optimal policy is the arg-max:
+$\pi^\*(s) = \arg\max_a \sum_{s'} P(s'\mid s,a)[R + \gamma V^\*(s')]$.
+
+Value iteration applies the right-hand side as an update operator $T$. $T$ is a **$\gamma$-contraction**
+in the max-norm: $\lVert TV - TU\rVert_\infty \le \gamma \lVert V - U\rVert_\infty$. By the Banach
+fixed-point theorem it has a unique fixed point ($V^\*$) and iterating converges to it geometrically —
+the error shrinks by a factor $\gamma$ each sweep. That contraction is *why* the simple "sweep and
+repeat" loop is guaranteed to find the optimal values.
+
+## Hands-on implementation
+
+Value iteration on a tiny 4-state line MDP: reach the goal state 3 for reward +1, discount
+$\gamma=0.9$. We iterate the Bellman update to convergence, then read off the greedy policy.
+
+<CodeTutorial
+  title="Value iteration on a small MDP"
+  exerciseId="value-iteration"
+  language="python"
+  setup={`# No dependencies — a 4-state deterministic MDP.`}
+  starter={`STATES = [0, 1, 2, 3]
+ACTIONS = ["L", "R"]
+GAMMA = 0.9
+GOAL = 3
+
+def step(s, a):
+    if s == GOAL:
+        return s, 0.0                      # terminal: absorbing, no further reward
+    ns = max(0, s - 1) if a == "L" else min(GOAL, s + 1)
+    reward = 1.0 if ns == GOAL else 0.0
+    return ns, reward
+
+def value_iteration(theta=1e-6):
+    V = {s: 0.0 for s in STATES}
+    # TODO: repeat sweeps until max change < theta:
+    #   for each non-goal s: V[s] = max over a of (reward + GAMMA * V[next_state])
+    # then build the greedy policy: policy[s] = argmax_a (reward + GAMMA * V[next])
+    raise NotImplementedError
+
+V, policy = value_iteration()
+for s in STATES:
+    print("V(%d) = %.3f" % (s, V[s]))
+print("policy:", policy)`}
+  solution={`STATES = [0, 1, 2, 3]
+ACTIONS = ["L", "R"]
+GAMMA = 0.9
+GOAL = 3
+
+def step(s, a):
+    if s == GOAL:
+        return s, 0.0
+    ns = max(0, s - 1) if a == "L" else min(GOAL, s + 1)
+    reward = 1.0 if ns == GOAL else 0.0
+    return ns, reward
+
+def value_iteration(theta=1e-6):
+    V = {s: 0.0 for s in STATES}
+    while True:
+        delta = 0.0
+        for s in STATES:
+            if s == GOAL:
+                continue
+            best = max(step(s, a)[1] + GAMMA * V[step(s, a)[0]] for a in ACTIONS)
+            delta = max(delta, abs(best - V[s]))
+            V[s] = best
+        if delta < theta:
+            break
+    policy = {}
+    for s in STATES:
+        if s == GOAL:
+            continue
+        policy[s] = max(ACTIONS, key=lambda a: step(s, a)[1] + GAMMA * V[step(s, a)[0]])
+    return V, policy
+
+V, policy = value_iteration()
+for s in STATES:
+    print("V(%d) = %.3f" % (s, V[s]))
+print("policy:", policy)`}
+  expectedOutput={`V(0) = 0.810
+V(1) = 0.900
+V(2) = 1.000
+V(3) = 0.000
+policy: {0: 'R', 1: 'R', 2: 'R'}`}
+>
+The values fall out of the Bellman recursion: state 2 moves to the goal for reward 1 (V=1.0), state 1
+is one discount away (0.9·1.0 = 0.9), state 0 is two away (0.9·0.9 = 0.81). The greedy policy is "go
+right everywhere" — optimal. Notice $\gamma$ encodes patience: the value decays by 0.9 per step of
+distance from the reward, which is exactly how far-sightedness is quantified.
+</CodeTutorial>
+
+## Real-world applications
+
+The MDP frame underlies all of reinforcement learning ([[s4-m2-l2]], [[s11-m1-l1]]) and is how we think
+rigorously about agents that act over time. RLHF — the technique that aligns LLMs — is an MDP where the
+"policy" is the model and rewards come from human preferences. Even when you don't literally run value
+iteration, the Bellman idea (good decisions maximize long-term, not immediate, value) is the mental
+model for designing agent reward signals and for reasoning about why a greedy, myopic agent makes bad
+long-horizon choices ([[s4-m3-l2]]).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="book" title="Reinforcement Learning: An Introduction (Ch. 3–4)" source="Sutton & Barto" url="http://incompleteideas.net/book/the-book.html">
+    The definitive, free treatment of MDPs, Bellman equations, and dynamic programming (value/policy
+    iteration).
+  </Resource>
+  <Resource kind="course" title="RL Course — MDPs & Dynamic Programming" source="David Silver (DeepMind/UCL)" url="https://www.davidsilver.uk/teaching/">
+    The classic lecture series; the early lectures derive the Bellman equations and solution methods
+    cleanly.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="hard" required={true} hints={["Max over actions of expected (reward + γ·V(next)).", "It defines V* in terms of itself."]} solution={"The Bellman optimality equation is V*(s) = max_a Σ_s' P(s'|s,a)[R(s,a,s') + γ V*(s')]. It says the optimal value of a state is the best action's expected immediate reward plus the discounted optimal value of the resulting state — a self-consistent (recursive) definition of V*. Value iteration turns the right-hand side into an update operator T and applies it repeatedly: V ← TV. This converges because T is a γ-contraction in the max-norm (||TV − TU||∞ ≤ γ||V − U||∞), so by the Banach fixed-point theorem T has a unique fixed point (V*) and iterating converges to it geometrically — the error shrinks by a factor γ each sweep. After convergence, the optimal policy is the arg-max action in the equation."}>
+Write the Bellman optimality equation and explain why iterating it (value iteration) is guaranteed to
+converge to $V^\*$.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["What does γ near 0 vs near 1 do?", "What goes wrong if γ=1 with infinite horizon?"]} solution={"γ is the discount factor weighting future rewards relative to immediate ones. Near 0 the agent is myopic — it cares almost only about immediate reward and ignores long-term consequences; near 1 it is far-sighted — it values distant rewards almost as much as immediate ones and will take actions that pay off much later. γ also serves a mathematical role: with γ<1 the infinite sum of discounted future rewards converges to a finite value, which keeps value functions well-defined over an infinite horizon and makes the Bellman operator a contraction (guaranteeing convergence). With γ=1 over an infinite horizon the return can diverge, so you need an alternative formulation (episodic tasks or average-reward). Practically, γ is the single knob for how patient vs. greedy an agent is."}>
+Explain the role of the discount factor $\gamma$ both behaviorally (myopic vs. far-sighted) and
+mathematically (why $\gamma<1$ matters).
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s4-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "The Markov property in an MDP means:",
+      options: [
+        "Rewards are always positive",
+        "The next-state distribution depends only on the current state and action, not the full history",
+        "The policy is deterministic",
+        "The discount factor is 1",
+      ],
+      answer: 1,
+      explanation: "P(s'|s,a) conditions on the present state/action alone — that memorylessness is what makes MDPs tractable.",
+    },
+    {
+      prompt: "The Bellman optimality equation expresses V*(s) as:",
+      options: [
+        "The immediate reward only",
+        "The max over actions of expected (immediate reward + γ·V*(next state))",
+        "The average of all state values",
+        "A fixed constant",
+      ],
+      answer: 1,
+      explanation: "Optimal value = best action's expected immediate reward plus discounted value of where you land.",
+    },
+    {
+      prompt: "Value iteration converges because the Bellman update operator is:",
+      options: [
+        "Linear",
+        "A γ-contraction with a unique fixed point (V*), so iterating converges geometrically",
+        "Random",
+        "Only valid for two states",
+      ],
+      answer: 1,
+      explanation: "Contraction + Banach fixed-point theorem ⇒ unique fixed point and guaranteed convergence at rate γ.",
+    },
+  ]}
+/>

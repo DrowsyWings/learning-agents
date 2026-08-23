@@ -1,0 +1,222 @@
+## Intuitive explanation
+
+Classical planning ([[s4-m1-l1]], [[s4-m2-l1]]) needs a formal model of states and actions. LLM-based
+planning trades that formality for flexibility: give a model a fuzzy, natural-language goal and it can
+**decompose** it into subtasks and sequence them — no hand-built state space required. "Write a
+literature review" becomes "find sources → read and extract → group by theme → draft → add citations."
+This is how agents tackle open-ended work that no one could pre-model.
+
+The core skill is **good decomposition**. A strong plan has subtasks that are (1) *verifiable* — you
+can tell when each is done; (2) *appropriately sized* — not so big they're really the whole problem,
+not so small they're noise; and (3) *correctly ordered*, respecting dependencies. Decomposition isn't
+just a to-do list: it's a dependency graph, and executing it well means running tasks in an order that
+honors what depends on what — exactly the plan-and-execute pattern from [[s3-m3-l1]], now with the LLM
+as the planner.
+
+## Technical deep dive
+
+Two decomposition styles:
+
+- **Upfront (plan-then-execute)** — generate the whole plan first, then execute. Inspectable and
+  approvable before any action; best when the structure is knowable.
+- **Interleaved (decompose-as-you-go)** — expand the next subtask only when you reach it (least-to-most
+  prompting is the canonical example). Adapts to what earlier steps revealed; best when later steps
+  depend on earlier results.
+
+Real plans are **DAGs**, not just lists: some subtasks depend on others, and independent ones can run
+in parallel. Executing a plan means a **topological sort** — run a task only once all its prerequisites
+are done.
+
+```mermaid
+flowchart TB
+  G["goal"] --> P["LLM planner: emit subtasks + dependencies (a DAG)"]
+  P --> T["topological order"]
+  T --> X["execute each subtask (a tool call or a ReAct sub-loop)"]
+  X --> M{"on track?"}
+  M -->|yes| X
+  M -->|no / new info| RP["replan the remaining subtasks"]
+  RP --> T
+```
+
+**Making subtasks verifiable** is what separates a plan that an agent can actually execute from a vague
+wish. "Improve the intro" is unverifiable; "ensure the intro states the thesis in the first sentence"
+has a checkable condition the executor (and a reflection step, [[s3-m2-l2]]) can test. Verifiability is
+also what lets you **monitor progress** and decide when to **replan**: if a subtask's output fails its
+check or reveals the plan was wrong, regenerate the remaining steps from the current state rather than
+blindly pressing on.
+
+<Callout variant="key" title="Plan quality = decomposition quality">
+An agent rarely fails because it can't execute a step; it fails because the decomposition was bad —
+subtasks too vague to verify, mis-ordered dependencies, or steps that don't actually compose into the
+goal. Invest in the plan; the execution is the easy part.
+</Callout>
+
+## Mathematical foundations
+
+A plan is a **directed acyclic graph** $G=(V,E)$: nodes are subtasks, an edge $u\to v$ means $v$
+depends on $u$. A valid execution order is a **topological ordering** — a linear sequence where every
+task appears after all its prerequisites. Such an ordering exists **iff $G$ is acyclic**; a cycle means
+a circular dependency with no valid order (and a planning bug to catch). Computing the order is
+$O(|V|+|E|)$ (Kahn's algorithm / DFS). Independent subtasks — those with no path between them — can
+execute **in parallel**, and the fastest possible completion time is the length of the **critical
+path** (the longest dependency chain), the planning analogue of the $N^2/k$ parallelism win from
+[[s3-m3-l1]]. So decomposition doesn't just organize work; its graph structure *bounds* how fast the
+task can finish.
+
+## Hands-on implementation
+
+A mock LLM planner emits subtasks with dependencies, and the executor runs them in a valid
+(topologically sorted) order — detecting cycles as a planning error. This is the engine under a
+plan-and-execute agent.
+
+<CodeTutorial
+  title="Decompose into a DAG and execute in dependency order"
+  exerciseId="decompose-dag"
+  language="python"
+  setup={`# No dependencies — a mock planner returns subtasks with prerequisites.`}
+  starter={`def plan(goal):
+    # each subtask: id -> (description, [prerequisite ids])
+    return {
+        "research": ("gather sources on " + goal, []),
+        "outline":  ("draft an outline", ["research"]),
+        "write":    ("write the draft", ["outline"]),
+        "cite":     ("add citations", ["research", "write"]),
+    }
+
+def topo_order(tasks):
+    # TODO: repeatedly emit any task whose prerequisites are all already done,
+    # until all tasks are ordered. Raise ValueError if no task can progress (a cycle).
+    raise NotImplementedError
+
+def execute(goal):
+    tasks = plan(goal)
+    order = topo_order(tasks)
+    results = []
+    for tid in order:
+        desc, deps = tasks[tid]
+        results.append(tid + ": " + desc + "  (after " + str(deps) + ")")
+    return order, results
+
+order, results = execute("agent memory")
+print("order:", order)
+for r in results:
+    print(r)`}
+  solution={`def plan(goal):
+    return {
+        "research": ("gather sources on " + goal, []),
+        "outline":  ("draft an outline", ["research"]),
+        "write":    ("write the draft", ["outline"]),
+        "cite":     ("add citations", ["research", "write"]),
+    }
+
+def topo_order(tasks):
+    order, done = [], set()
+    while len(done) < len(tasks):
+        progressed = False
+        for tid, (_, deps) in tasks.items():
+            if tid not in done and all(d in done for d in deps):
+                order.append(tid)
+                done.add(tid)
+                progressed = True
+        if not progressed:
+            raise ValueError("cyclic dependency")
+    return order
+
+def execute(goal):
+    tasks = plan(goal)
+    order = topo_order(tasks)
+    results = []
+    for tid in order:
+        desc, deps = tasks[tid]
+        results.append(tid + ": " + desc + "  (after " + str(deps) + ")")
+    return order, results
+
+order, results = execute("agent memory")
+print("order:", order)
+for r in results:
+    print(r)`}
+  expectedOutput={`order: ['research', 'outline', 'write', 'cite']
+research: gather sources on agent memory  (after [])
+outline: draft an outline  (after ['research'])
+write: write the draft  (after ['outline'])
+cite: add citations  (after ['research', 'write'])`}
+>
+The planner returns a dependency graph, and the executor runs each task only once its prerequisites are
+satisfied — `cite` waits for both `research` and `write`. If the planner ever emitted a circular
+dependency, `topo_order` raises instead of looping forever, surfacing the planning bug. Swap `plan` for
+a real LLM call that emits subtasks + dependencies and this is a working plan-and-execute core.
+</CodeTutorial>
+
+## Real-world applications
+
+Deep-research assistants, coding agents planning multi-file changes, and "do my taxes"-style task
+agents all run LLM decomposition. Frameworks ([[s8-m1-l1]]) expose planner nodes and dependency graphs
+directly (LangGraph's state graph is a DAG executor). Least-to-most and related prompting techniques
+improve reasoning precisely by forcing explicit decomposition. The verifiable-subtask discipline here
+feeds straight into evaluation ([[s9-m1-l1]]) — a plan of checkable subtasks is a plan you can measure.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Least-to-Most Prompting Enables Complex Reasoning in LLMs" source="Zhou et al., 2022 (arXiv)" url="https://arxiv.org/abs/2205.10625">
+    Decompose a hard problem into ordered sub-problems and solve them in sequence — the canonical
+    LLM-decomposition method.
+  </Resource>
+  <Resource kind="blog" title="Building effective agents" source="Anthropic" url="https://www.anthropic.com/engineering/building-effective-agents">
+    Practical guidance on the planner/orchestrator patterns and when upfront vs. interleaved
+    decomposition fits.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Verifiable, right-sized, correctly ordered.", "What can you check/monitor?"]} solution={"A good subtask is (1) verifiable — it has a checkable completion condition ('intro states the thesis in the first sentence'), not a vague wish ('improve the intro'); (2) appropriately sized — small enough to execute as a unit but not so tiny it's noise, and not so large it's really the whole problem; (3) correctly ordered with explicit dependencies, so prerequisites run first. Verifiability matters most for an executing agent because it is what lets the agent (and a reflection/check step) tell when a step is actually done, monitor progress against the plan, and decide when to replan: if a subtask's output fails its check or reveals the plan was wrong, the agent regenerates the remaining steps instead of blindly continuing. Without verifiable subtasks the agent can't detect failure or know when to stop, so bad decompositions — not execution errors — are the usual cause of agent failure."}>
+List the properties of a good subtask decomposition, and explain why verifiability in particular
+matters for an executing agent.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Plan = DAG; valid order = topological sort.", "When does no valid order exist?"]} solution={"A plan is a directed acyclic graph G=(V,E): nodes are subtasks and an edge u→v means v depends on u. A valid execution order is a topological ordering — a linear sequence in which every task appears after all its prerequisites. Such an ordering exists if and only if G is acyclic; a cycle encodes a circular dependency (A needs B, B needs A) for which no valid order exists, so detecting that no task can make progress signals a planning bug to catch rather than loop on. Independent subtasks (no path between them) can run in parallel, and the minimum completion time is the length of the critical path — the longest dependency chain — so the graph's structure bounds how fast the task can finish."}>
+Explain why a plan is modeled as a DAG and when a valid execution order fails to exist. What determines
+the fastest possible completion time if independent subtasks run in parallel?
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s4-m3-l1-quiz"
+  questions={[
+    {
+      prompt: "Executing an LLM-generated plan with dependencies requires:",
+      options: [
+        "Running tasks in random order",
+        "A topological sort — running each task only after all its prerequisites are done",
+        "Running every task in parallel regardless of dependencies",
+        "Ignoring the dependencies",
+      ],
+      answer: 1,
+      explanation: "A plan is a DAG; a topological ordering respects every dependency, and independent tasks may run in parallel.",
+    },
+    {
+      prompt: "A well-decomposed subtask should above all be:",
+      options: [
+        "As large as possible",
+        "Verifiable — with a checkable completion condition the agent can test",
+        "Written in passive voice",
+        "Dependent on every other subtask",
+      ],
+      answer: 1,
+      explanation: "Verifiable subtasks let the agent detect completion, monitor progress, and decide when to replan.",
+    },
+    {
+      prompt: "Interleaved (decompose-as-you-go) decomposition is preferable when:",
+      options: [
+        "The full structure is known in advance and needs approval",
+        "Later subtasks depend on what earlier steps reveal, so the plan must adapt",
+        "You never use tools",
+        "The task has exactly one step",
+      ],
+      answer: 1,
+      explanation: "Expand the next subtask only when you reach it — least-to-most style — when the path depends on earlier results.",
+    },
+  ]}
+/>

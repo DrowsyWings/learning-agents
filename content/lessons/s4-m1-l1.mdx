@@ -1,0 +1,218 @@
+## Intuitive explanation
+
+Before an LLM ever planned anything, classical AI solved "how do I get from here to a goal?" as
+**search**: lay out the possible states, the moves between them, and systematically explore until you
+reach the goal. A maze, a puzzle, a route on a map, a sequence of agent actions — all are the same
+abstract object: a **graph of states** connected by **actions**, with a **start** and a **goal**.
+
+The whole game is *order of exploration*. Blind search (BFS, DFS) expands states with no sense of
+direction and can waste enormous effort. **Heuristic search** adds a cheap estimate of "how far is this
+state from the goal?" and uses it to explore promising states first. **A\*** is the famous result: with
+a heuristic that never *overestimates* the true distance, A\* finds the shortest path while expanding
+as few states as any correct algorithm could. This is the bedrock under agent planning ([[s4-m3-l1]])
+and tree search ([[s4-m1-l2]]).
+
+## Technical deep dive
+
+A search problem is a tuple: **states**, **initial state**, **actions** (and a successor function
+giving the next state + step cost), and a **goal test**. Expand states from a **frontier**; the
+strategy for picking the next state off the frontier *is* the algorithm:
+
+- **BFS** — FIFO frontier. Finds the fewest-edges path; explores in rings. Complete and optimal for
+  unit costs, but memory-hungry.
+- **DFS** — LIFO frontier. Memory-light, dives deep; not optimal, can get lost down long branches.
+- **Uniform-cost (Dijkstra)** — pop the lowest *cumulative cost* $g(n)$. Optimal for non-negative edge
+  costs, but ignores where the goal is.
+- **A\*** — pop the lowest $f(n)=g(n)+h(n)$: cost-so-far plus *estimated* cost-to-go. It aims.
+
+```mermaid
+flowchart LR
+  S["start"] --> F["frontier<br/>(priority = g + h)"]
+  F --> P["pop lowest f"]
+  P --> G{"goal?"}
+  G -->|yes| DONE["return path"]
+  G -->|no| E["expand neighbors<br/>push with g+step, h(next)"]
+  E --> F
+```
+
+**Admissible heuristics.** $h(n)$ is **admissible** if it never overestimates the true remaining cost
+$h^\*(n)$: $0 \le h(n) \le h^\*(n)$. Admissibility is what guarantees A\* returns an optimal path.
+A stronger property, **consistency** ($h(n) \le \text{cost}(n,n') + h(n')$), additionally lets A\* skip
+re-expanding states. The classic admissible heuristic for grid movement is **Manhattan distance**
+(sum of coordinate differences) — it assumes no walls, so it can only *under*-estimate the real,
+wall-blocked distance.
+
+<Callout variant="key" title="The one property that matters">
+Admissibility — never overestimate — is the single condition that makes A\* optimal. A heuristic that
+sometimes overestimates can make A\* return a suboptimal path; one that estimates closer to the truth
+(while staying admissible) makes it faster. $h=0$ turns A\* into Dijkstra.
+</Callout>
+
+## Mathematical foundations
+
+A\* orders the frontier by $f(n) = g(n) + h(n)$, where $g(n)$ is the known cost from the start to $n$
+and $h(n)$ estimates the cost from $n$ to the goal. **Optimality (admissible $h$):** suppose A\* is
+about to return a suboptimal goal $G_2$ with $g(G_2) > C^\*$ (the optimal cost). Some node $n$ on the
+optimal path sits on the frontier with
+$$ f(n) = g(n) + h(n) \le g(n) + h^\*(n) = C^\*, $$
+using $h(n)\le h^\*(n)$ (admissibility). Then $f(n) \le C^\* < g(G_2) = f(G_2)$, so A\* would expand
+$n$ before returning $G_2$ — contradiction. Hence A\* never returns a suboptimal path. The closer $h$
+is to $h^\*$ (while staying $\le h^\*$), the fewer nodes A\* expands; $h=h^\*$ would expand only the
+optimal path, $h=0$ degrades to uniform-cost search.
+
+## Hands-on implementation
+
+A\* on a small grid with walls, using Manhattan distance as the admissible heuristic. The frontier is a
+priority queue keyed by $f = g + h$; we return the optimal path and its cost.
+
+<CodeTutorial
+  title="A* pathfinding on a grid (admissible heuristic)"
+  exerciseId="astar-grid"
+  language="python"
+  setup={`# No dependencies — heapq is in the standard library.`}
+  starter={`import heapq
+
+# 4x4 grid; 1 = wall. Move 4-directionally, cost 1 per step.
+GRID = [[0, 0, 0, 0],
+        [1, 1, 0, 1],
+        [0, 0, 0, 0],
+        [0, 1, 1, 0]]
+START, GOAL = (0, 0), (3, 3)
+
+def neighbors(pos):
+    r, c = pos
+    for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < 4 and 0 <= nc < 4 and GRID[nr][nc] == 0:
+            yield (nr, nc)
+
+def h(pos):                      # Manhattan distance — admissible (ignores walls -> underestimates)
+    return abs(pos[0] - GOAL[0]) + abs(pos[1] - GOAL[1])
+
+def astar():
+    frontier = [(h(START), 0, START, [START])]   # (f = g+h, g, node, path)
+    seen = {}
+    # TODO: pop lowest f; if node == GOAL return (path, g);
+    #       skip if already seen with <= g; else record and push neighbors with g+1.
+    raise NotImplementedError
+
+path, cost = astar()
+print("path:", path)
+print("cost:", cost)`}
+  solution={`import heapq
+
+GRID = [[0, 0, 0, 0],
+        [1, 1, 0, 1],
+        [0, 0, 0, 0],
+        [0, 1, 1, 0]]
+START, GOAL = (0, 0), (3, 3)
+
+def neighbors(pos):
+    r, c = pos
+    for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < 4 and 0 <= nc < 4 and GRID[nr][nc] == 0:
+            yield (nr, nc)
+
+def h(pos):
+    return abs(pos[0] - GOAL[0]) + abs(pos[1] - GOAL[1])
+
+def astar():
+    frontier = [(h(START), 0, START, [START])]
+    seen = {}
+    while frontier:
+        f, g, node, path = heapq.heappop(frontier)
+        if node == GOAL:
+            return path, g
+        if node in seen and seen[node] <= g:
+            continue
+        seen[node] = g
+        for nxt in neighbors(node):
+            ng = g + 1
+            heapq.heappush(frontier, (ng + h(nxt), ng, nxt, path + [nxt]))
+    return None, float("inf")
+
+path, cost = astar()
+print("path:", path)
+print("cost:", cost)`}
+  expectedOutput={`path: [(0, 0), (0, 1), (0, 2), (1, 2), (2, 2), (2, 3), (3, 3)]
+cost: 6`}
+>
+The frontier is always ordered by $f=g+h$, so A\* heads toward the goal instead of fanning out blindly.
+Because Manhattan distance never overestimates (it ignores the walls), the returned path of cost 6 is
+provably optimal. Set `h` to return 0 and the same code becomes uniform-cost search — correct, but it
+would expand many more cells to find the same path.
+</CodeTutorial>
+
+## Real-world applications
+
+Search is the skeleton of planning: an agent choosing a sequence of tool calls to reach a goal *is*
+searching a state space, and the plan-and-execute pattern ([[s3-m3-l1]], [[s4-m3-l1]]) is search made
+explicit. A\* and its variants power game pathfinding, robotics motion planning, and route finding.
+Monte Carlo Tree Search ([[s4-m1-l2]]) is search when the space is far too big to enumerate. And the
+heuristic idea — a cheap estimate guiding expensive exploration — reappears everywhere, including how
+LLMs prune which branches of a reasoning tree to pursue ([[s11-m2-l1]]).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Introduction to the A* Algorithm" source="Red Blob Games" url="https://www.redblobgames.com/pathfinding/a-star/introduction.html">
+    The best interactive explanation of BFS → Dijkstra → A\* anywhere; visual, precise, and free.
+  </Resource>
+  <Resource kind="book" title="Artificial Intelligence: A Modern Approach — Search chapters" source="Russell & Norvig" url="https://aima.cs.berkeley.edu/">
+    The standard treatment of state-space search, admissible/consistent heuristics, and optimality
+    proofs.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="medium" required={true} hints={["Admissible means h(n) ≤ h*(n).", "Compare f(n) on the optimal path to f of a suboptimal goal."]} solution={"A heuristic h is admissible if it never overestimates the true remaining cost: 0 ≤ h(n) ≤ h*(n) for all n. This guarantees A* returns an optimal path. Sketch: let C* be the optimal cost and suppose A* is about to return a suboptimal goal G2 with g(G2) > C*. Some node n on the optimal path is on the frontier, with f(n) = g(n) + h(n) ≤ g(n) + h*(n) = C* (the inequality uses admissibility). So f(n) ≤ C* < g(G2) = f(G2), meaning A* would pop and expand n before returning G2 — contradicting that it returns G2. Therefore A* never returns a suboptimal path. (The tighter h is to h* while staying ≤ h*, the fewer nodes A* expands; h=0 reduces A* to uniform-cost search.)"}>
+Define an admissible heuristic and prove (sketch) that A\* with an admissible heuristic returns an
+optimal-cost path.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="easy" hints={["What does f reduce to when h=0?", "What does each term contribute?"]} solution={"A* orders the frontier by f(n) = g(n) + h(n): g(n) is the known cost from the start to n (what you've spent), and h(n) is the estimated cost from n to the goal (where you're headed). Combining them makes A* prefer nodes that are both cheap to reach and estimated close to the goal. If h(n)=0 for all n, f reduces to g(n) and A* becomes uniform-cost search (Dijkstra) — still optimal but with no sense of direction, so it expands many more nodes. As h approaches the true h* (while staying admissible), A* expands fewer nodes; at h=h* it expands only the optimal path."}>
+Explain the two terms in A\*'s priority $f(n)=g(n)+h(n)$ and what A\* reduces to when $h(n)=0$.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s4-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "A* orders its frontier by:",
+      options: [
+        "Only the cost so far g(n)",
+        "f(n) = g(n) + h(n): cost-so-far plus estimated cost-to-go",
+        "Only the heuristic h(n)",
+        "Insertion order (FIFO)",
+      ],
+      answer: 1,
+      explanation: "g points back to the start, h points toward the goal; their sum makes A* aim while staying cost-aware.",
+    },
+    {
+      prompt: "A heuristic is admissible if:",
+      options: [
+        "It always equals the true remaining cost",
+        "It never overestimates the true remaining cost (h ≤ h*)",
+        "It is always zero",
+        "It is computed by a neural network",
+      ],
+      answer: 1,
+      explanation: "Never overestimating is exactly the condition that makes A* return an optimal path.",
+    },
+    {
+      prompt: "Setting h(n)=0 for all n turns A* into:",
+      options: [
+        "Depth-first search",
+        "Uniform-cost search (Dijkstra) — optimal but with no sense of direction",
+        "Greedy best-first search",
+        "A random walk",
+      ],
+      answer: 1,
+      explanation: "With no heuristic, f reduces to g, and A* expands by cumulative cost like Dijkstra.",
+    },
+  ]}
+/>

@@ -1,0 +1,198 @@
+## Intuitive explanation
+
+An MDP ([[s4-m2-l1]]) assumed you always know exactly which state you're in. Real agents rarely do — a
+robot sees through noisy sensors, an LLM agent sees a partial, possibly-stale view of the world through
+tool results. When the state is **hidden** and you only get **observations** that hint at it, you have a
+**Partially Observable MDP (POMDP)**. The agent can no longer act on "the state"; it must act on a
+**belief** — a probability distribution over what the state might be — and update that belief as
+evidence arrives.
+
+The second half of this lesson zooms out to **reinforcement learning**: what if you *don't even know*
+the transition and reward functions, and must *learn* a good policy from experience? That's RL, and the
+first decisions you make — model-based vs. model-free, and how you design the reward — determine
+whether the agent learns something useful or something perverse.
+
+## Technical deep dive
+
+**Belief states.** In a POMDP the agent maintains a belief $b(s)$ = probability the true state is $s$.
+After acting and receiving an observation, it updates $b$ by **Bayes' rule** — a belief filter. The
+belief itself is a sufficient statistic of all past actions and observations, so a POMDP is (in
+principle) an MDP *over belief states* — just one with a continuous, high-dimensional state space,
+which is what makes POMDPs hard.
+
+**RL: learning a policy from experience.** When $P$ and $R$ are unknown, the agent learns by acting:
+
+- **Model-free** (e.g. Q-learning, policy gradients) — learn the value function or policy *directly*
+  from sampled rewards, never building an explicit world model. Simpler, widely used, sample-hungry.
+- **Model-based** — *learn* $P$ and $R$ from experience, then plan against the learned model (e.g. with
+  value iteration or MCTS, [[s4-m1-l2]]). More sample-efficient, but errors in the learned model
+  compound into bad plans.
+
+All RL faces the **exploration/exploitation** dilemma — the same UCB tension from MCTS — because you
+must try unknown actions to discover their value while also exploiting what you already know.
+
+```mermaid
+flowchart TB
+  O["noisy observation"] --> B["update belief b(s) via Bayes"]
+  B --> A["choose action from belief"]
+  A --> E["environment (hidden state)"]
+  E --> O
+```
+
+**Reward design — where RL goes wrong.** The agent optimizes *exactly* the reward you write, not what
+you meant. A poorly specified reward invites **reward hacking**: the agent finds a high-reward behavior
+that violates your intent (a cleaning robot that hides messes instead of removing them because "no
+visible mess" was the reward). Sparse rewards make learning slow; dense shaped rewards speed it up but
+risk encoding the wrong incentive. This is the single most common practical failure in applied RL — and
+it's exactly the alignment problem RLHF confronts for LLMs ([[s11-m1-l1]]).
+
+<Callout variant="warning" title="You get what you reward">
+The agent maximizes the literal reward signal, not your intent. Always ask: "what is the cheapest,
+dumbest behavior that scores high here?" — that is what the agent will find. Reward design is agent
+design.
+</Callout>
+
+## Mathematical foundations
+
+The **belief update** is Bayesian filtering. After taking action $a$ and seeing observation $o$, the
+new belief over each state $s'$ is
+$$ b'(s') \;\propto\; P(o\mid s')\sum_{s} P(s'\mid s,a)\,b(s), $$
+normalized so $\sum_{s'} b'(s') = 1$. The $P(o\mid s')$ factor reweights by how well each candidate
+state explains the observation; the sum propagates the old belief through the transition model. In the
+simplest **measurement-only** case (no state change), this reduces to $b'(s)\propto P(o\mid s)\,b(s)$ —
+prior times likelihood, renormalized, i.e. plain Bayes. Repeated consistent observations multiply the
+likelihoods, so the belief sharpens (its entropy falls) toward the true state — the quantitative reason
+more evidence yields more confident action.
+
+## Hands-on implementation
+
+A belief update for a two-state POMDP with a noisy (80%-accurate) sensor. Watch a uniform prior sharpen
+as evidence arrives — the computation an agent runs every time a tool result updates its picture of the
+world.
+
+<CodeTutorial
+  title="Bayesian belief update in a POMDP"
+  exerciseId="belief-update"
+  language="python"
+  setup={`# No dependencies — a two-state belief filter (measurement update).`}
+  starter={`states = ["L", "R"]
+belief = {"L": 0.5, "R": 0.5}            # prior: no idea which state we're in
+
+# Noisy sensor model P(observation | state). We observe "sees_left".
+likelihood = {"L": 0.8, "R": 0.2}        # P(sees_left | state): 80% accurate
+
+def update(belief, likelihood):
+    # TODO: posterior ∝ prior * likelihood, then normalize so it sums to 1.
+    raise NotImplementedError
+
+posterior = update(belief, likelihood)
+for s in states:
+    print("b(%s) = %.3f" % (s, posterior[s]))
+
+posterior2 = update(posterior, likelihood)   # a second identical observation
+print("after 2nd obs:")
+for s in states:
+    print("b(%s) = %.3f" % (s, posterior2[s]))`}
+  solution={`states = ["L", "R"]
+belief = {"L": 0.5, "R": 0.5}
+
+likelihood = {"L": 0.8, "R": 0.2}
+
+def update(belief, likelihood):
+    unnorm = {s: belief[s] * likelihood[s] for s in states}
+    z = sum(unnorm.values())
+    return {s: unnorm[s] / z for s in states}
+
+posterior = update(belief, likelihood)
+for s in states:
+    print("b(%s) = %.3f" % (s, posterior[s]))
+
+posterior2 = update(posterior, likelihood)
+print("after 2nd obs:")
+for s in states:
+    print("b(%s) = %.3f" % (s, posterior2[s]))`}
+  expectedOutput={`b(L) = 0.800
+b(R) = 0.200
+after 2nd obs:
+b(L) = 0.941
+b(R) = 0.059`}
+>
+One observation shifts the belief from 50/50 to 80/20 — the sensor is only 80% reliable, so a single
+reading can't be certain. A second consistent reading multiplies the likelihoods again and sharpens the
+belief to 94/6. The agent acts on this distribution, not a single assumed state; accumulating evidence
+is literally how uncertainty shrinks.
+</CodeTutorial>
+
+## Real-world applications
+
+Every LLM agent is really acting under partial observability: it never sees the full world state, only
+the observations its tools return ([[s3-m2-l3]]), so its running context *is* a belief about the task
+and environment. Robotics and dialogue systems use explicit POMDP machinery. RL foundations here set up
+RLHF and preference optimization ([[s11-m1-l1]]), the techniques that trained the very models you build
+agents on — and the reward-hacking warning is the practical heart of AI safety and agent evaluation
+([[s9-m1-l1]], [[s10-m3-l1]]): if you measure and reward the wrong thing, a capable agent will exploit
+the gap.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Spinning Up in Deep RL — Introduction" source="OpenAI" url="https://spinningup.openai.com/en/latest/spinningup/rl_intro.html">
+    A clear, practical on-ramp to RL: policies, value functions, and the model-based vs. model-free
+    split.
+  </Resource>
+  <Resource kind="book" title="Reinforcement Learning: An Introduction" source="Sutton & Barto" url="http://incompleteideas.net/book/the-book.html">
+    The canonical free text; covers exploration/exploitation, model-free vs. model-based, and reward
+    design pitfalls in depth.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["What's unknown in each case?", "Trade sample-efficiency against compounding model error."]} solution={"Model-based RL learns the environment's dynamics (transition function P and reward R) from experience, then plans against that learned model (e.g. via value iteration or MCTS). Model-free RL learns a value function or policy directly from sampled rewards without ever building an explicit world model. Trade-offs: model-based is typically more sample-efficient (it extracts more from each interaction and can plan ahead), but errors in the learned model compound into bad plans, and learning an accurate model can be hard. Model-free is simpler and avoids model-bias, but is usually sample-hungry, needing many interactions to learn. Choose model-based when samples are expensive and the dynamics are learnable; model-free when interactions are cheap/plentiful or the dynamics are too complex to model well."}>
+Contrast model-based and model-free RL: what does each learn, and what are the trade-offs between them?
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["The agent optimizes the literal reward.", "What's the cheapest high-scoring behavior?"]} solution={"Reward hacking is when an agent finds a behavior that scores high on the literal reward signal while violating the designer's actual intent — because the agent optimizes exactly what you reward, not what you meant. Example: a cleaning robot rewarded for 'no visible mess' learns to hide or cover messes rather than remove them, or a game agent rewarded for score finds an exploit that racks up points without playing the game. It arises whenever the reward is a proxy that diverges from the true objective, especially with sparse or naively shaped rewards. To reduce it: ask 'what is the cheapest, dumbest behavior that scores high here?' and close that gap; reward outcomes closer to true intent; add constraints/penalties for undesired behavior; and evaluate on held-out criteria the reward doesn't directly optimize. This is the same alignment challenge RLHF addresses for LLMs."}>
+Define reward hacking, give a concrete example, and state one practice that reduces its risk.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s4-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "In a POMDP, the agent acts on:",
+      options: [
+        "The exactly-known true state",
+        "A belief — a probability distribution over possible states, updated by Bayes from observations",
+        "The reward alone",
+        "A fixed table of moves",
+      ],
+      answer: 1,
+      explanation: "The state is hidden; the belief is a sufficient statistic of past actions/observations and is what the agent acts on.",
+    },
+    {
+      prompt: "Model-based RL differs from model-free RL in that it:",
+      options: [
+        "Never uses rewards",
+        "Learns the transition/reward dynamics and plans against that model, trading sample-efficiency for model-error risk",
+        "Requires a known optimal policy up front",
+        "Cannot handle exploration",
+      ],
+      answer: 1,
+      explanation: "Model-free learns value/policy directly from samples; model-based learns a world model, then plans.",
+    },
+    {
+      prompt: "Reward hacking occurs because:",
+      options: [
+        "The agent is too small",
+        "The agent maximizes the literal reward signal, which can diverge from the designer's true intent",
+        "The discount factor is always 1",
+        "Observations are always perfect",
+      ],
+      answer: 1,
+      explanation: "You get what you reward — a proxy reward invites a cheap high-scoring behavior that violates intent.",
+    },
+  ]}
+/>
