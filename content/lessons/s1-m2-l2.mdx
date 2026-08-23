@@ -1,0 +1,170 @@
+## Intuitive explanation
+
+A model needs a single number that says *how wrong it currently is* — the **loss**. Training is just
+pushing that number down. The choice of loss encodes what "wrong" means for your task:
+
+- Predicting a **continuous** quantity (price, temperature)? Penalize the squared gap — **mean
+  squared error**.
+- Predicting a **category** (which of 10 classes)? Penalize assigning low probability to the true
+  class — **cross-entropy**.
+
+Cross-entropy is the loss behind essentially every classifier and every LLM. When a language model
+trains, its loss is the cross-entropy between its predicted next-token distribution and the actual
+next token. Understanding it is non-negotiable.
+
+## Technical deep dive
+
+**Mean squared error (MSE)** for regression over $N$ examples:
+$$ \mathcal{L}_{\text{MSE}} = \frac{1}{N}\sum_{i=1}^N (\hat{y}_i - y_i)^2. $$
+Large errors are punished quadratically, so MSE is sensitive to outliers.
+
+**Cross-entropy (CE)** for classification. The model outputs a probability distribution $\hat{\mathbf{p}}$
+over $C$ classes; the true label is a one-hot vector $\mathbf{y}$. The loss for one example is:
+$$ \mathcal{L}_{\text{CE}} = -\sum_{c=1}^{C} y_c \log \hat{p}_c = -\log \hat{p}_{\text{true}}. $$
+Because $\mathbf{y}$ is one-hot, only the predicted probability of the *correct* class survives. If the
+model gives the true class probability $1.0$, loss is $-\log 1 = 0$; if it gives $0.01$, loss is
+$-\log 0.01 \approx 4.6$. CE punishes confident wrong answers brutally.
+
+### Softmax turns scores into probabilities
+
+Networks output unbounded **logits** $\mathbf{z}$. **Softmax** maps them to a valid distribution:
+$$ \hat{p}_c = \mathrm{softmax}(\mathbf{z})_c = \frac{e^{z_c}}{\sum_{k=1}^C e^{z_k}}. $$
+Softmax + cross-entropy are almost always used together, and for a beautiful reason (below).
+
+## Mathematical foundations
+
+**Cross-entropy is maximum likelihood.** Suppose the true next class is $t$. The model's likelihood of
+the data is $\hat{p}_t$. Maximizing likelihood = maximizing $\log \hat{p}_t$ = minimizing
+$-\log\hat{p}_t$, which is exactly CE. So minimizing cross-entropy *is* fitting the model by maximum
+likelihood — tying this lesson directly back to the learning objectives of [[s1-m1-l2]]. (The deeper
+information-theoretic meaning — entropy, KL divergence — is developed in [[math-l4]].)
+
+**Why softmax + CE compose so cleanly.** Combine them and differentiate the loss with respect to the
+logits $z_c$. The result is remarkably simple:
+$$ \frac{\partial \mathcal{L}_{\text{CE}}}{\partial z_c} = \hat{p}_c - y_c. $$
+The gradient is just *predicted minus actual*. This clean form is why the pairing is universal: it
+makes backpropagation ([[s1-m3-l2]] uses softmax too, [[s1-m2-l3]] uses this gradient) numerically
+stable and cheap. Derivation sketch: with $\mathcal{L}=-\log\hat p_t$ and $\hat p_c=e^{z_c}/\sum_k e^{z_k}$,
+$\partial \mathcal L/\partial z_c = \hat p_c - \mathbf{1}[c=t]$, using the softmax Jacobian
+$\partial \hat p_i/\partial z_j = \hat p_i(\delta_{ij}-\hat p_j)$ (see [[math-l2]]).
+
+<Callout variant="math" title="Numeric example">
+Logits $\mathbf{z}=[2.0, 1.0, 0.1]$, true class $=0$. Exponentials: $e^2\approx7.389$, $e^1\approx2.718$,
+$e^{0.1}\approx1.105$; sum $\approx11.212$. Softmax $\approx[0.659, 0.242, 0.099]$. Cross-entropy
+$=-\log 0.659 \approx 0.417$. Gradient on logits $=\hat{\mathbf p}-\mathbf y=[0.659-1,\,0.242,\,0.099]=[-0.341,\,0.242,\,0.099]$ — it pushes the true logit up and the others down.
+</Callout>
+
+## Hands-on implementation
+
+Implement numerically stable softmax and cross-entropy, and verify the clean gradient.
+
+<CodeTutorial
+  title="Softmax + cross-entropy and its gradient (NumPy)"
+  exerciseId="softmax-ce"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+
+def softmax(z):
+    # numerically stable: subtract max
+    raise NotImplementedError
+
+def cross_entropy(logits, label):
+    # logits: (C,), label: int index of true class. Return scalar loss.
+    raise NotImplementedError
+
+z = np.array([2.0, 1.0, 0.1]); t = 0
+p = softmax(z)
+print("softmax:", p.round(3))
+print("loss:", round(cross_entropy(z, t), 3))
+print("grad:", (p - np.eye(3)[t]).round(3))`}
+  solution={`import numpy as np
+
+def softmax(z):
+    z = z - np.max(z)            # stability: avoids exp overflow
+    e = np.exp(z)
+    return e / e.sum()
+
+def cross_entropy(logits, label):
+    p = softmax(logits)
+    return float(-np.log(p[label] + 1e-12))   # epsilon guards log(0)
+
+z = np.array([2.0, 1.0, 0.1]); t = 0
+p = softmax(z)
+print("softmax:", p.round(3))
+print("loss:", round(cross_entropy(z, t), 3))
+# The gradient of softmax-CE wrt logits is simply (p - onehot(t)).
+print("grad:", (p - np.eye(3)[t]).round(3))`}
+  expectedOutput={`softmax: [0.659 0.242 0.099]
+loss: 0.417
+grad: [-0.341  0.242  0.099]`}
+>
+The `z - max(z)` trick is mandatory: without it, large logits overflow `exp`. The printed gradient
+matches the analytic `p - y` — commit that identity to memory.
+</CodeTutorial>
+
+## Real-world applications
+
+- **LLM training**: the loss is token-level cross-entropy; "perplexity" (a common LLM metric) is just
+  $e^{\text{cross-entropy}}$.
+- **Classification everywhere**: vision, intent detection, safety classifiers in agent guardrails.
+- **Evaluation**: understanding CE underpins log-prob-based evaluation of model outputs ([[s2-m3-l3]]).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="course" title="CS231n: Linear Classification & Softmax notes" source="Stanford University" url="https://cs231n.github.io/linear-classify/">
+    A precise, worked treatment of softmax and cross-entropy with the exact gradient derived above.
+  </Resource>
+  <Resource kind="paper" title="Deep Learning (Ch. 5–6: ML Basics & Deep Feedforward Nets)" source="Goodfellow, Bengio, Courville" url="https://www.deeplearningbook.org/">
+    The standard reference; Chapter 5 frames losses as maximum-likelihood estimation.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="medium" required={true} hints={["Write L = -log softmax(z)_t.", "Use ∂softmax_i/∂z_j = p_i(δ_ij − p_j)."]} solution={"L = -log p_t where p_t = e^{z_t}/Σ_k e^{z_k}. ∂L/∂z_c = -(1/p_t)·∂p_t/∂z_c. Using ∂p_t/∂z_c = p_t(δ_{tc} − p_c), we get ∂L/∂z_c = -(δ_{tc} − p_c) = p_c − δ_{tc} = p_c − y_c. So the gradient is predicted minus one-hot target."}>
+Derive $\partial \mathcal{L}_{\text{CE}}/\partial z_c = \hat{p}_c - y_c$ for softmax + cross-entropy,
+using the softmax Jacobian $\partial \hat p_i/\partial z_j = \hat p_i(\delta_{ij}-\hat p_j)$.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="easy" hints={["What does -log(p) do as p → 0?", "Compare to a linear penalty."]} solution={"As the predicted probability of the true class → 0, -log(p) → +∞, so cross-entropy imposes an unbounded penalty on confidently-wrong predictions, whereas a linear penalty (like 1−p) would cap at 1. This strongly discourages the model from being confidently incorrect and gives large, informative gradients exactly when the model is badly wrong."}>
+Explain why cross-entropy penalizes a confident wrong prediction far more harshly than a linear loss
+like $1-\hat p_{\text{true}}$ would, and why that's desirable.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "For a one-hot label, the cross-entropy loss simplifies to:",
+      options: [
+        "The sum of all predicted probabilities",
+        "−log of the predicted probability of the true class",
+        "The squared error of the logits",
+        "The entropy of the label",
+      ],
+      answer: 1,
+      explanation: "Because the one-hot y zeroes every term except the true class, CE = −log p_true.",
+    },
+    {
+      prompt: "The gradient of softmax+cross-entropy with respect to the logits is:",
+      options: ["p · y", "p − y (predicted minus one-hot target)", "y − logits", "always zero"],
+      answer: 1,
+      explanation: "This clean form (p − y) is exactly why softmax and cross-entropy are paired.",
+    },
+    {
+      prompt: "Minimizing cross-entropy is equivalent to:",
+      options: [
+        "Minimizing variance",
+        "Maximum likelihood estimation of the model",
+        "Maximizing the entropy of predictions",
+        "Reducing the number of parameters",
+      ],
+      answer: 1,
+      explanation: "Maximizing log p_true = minimizing −log p_true = cross-entropy, i.e. maximum likelihood.",
+    },
+  ]}
+/>

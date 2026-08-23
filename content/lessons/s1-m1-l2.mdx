@@ -1,0 +1,198 @@
+## Intuitive explanation
+
+Three ways to learn, distinguished entirely by **what feedback you get**:
+
+- **Supervised learning** — you learn with an answer key. Each example comes with the correct label
+  ("this image is a cat"). You learn to reproduce the mapping.
+- **Unsupervised learning** — no answer key, just data. You learn *structure*: clusters, directions
+  of variation, a compressed representation. Nobody tells you what's "right."
+- **Reinforcement learning (RL)** — no answer key, but you get **rewards** for actions in an
+  environment. You learn a *behavior* that maximizes long-run reward, discovering good actions by
+  trial and error.
+
+A quick analogy: supervised is studying with worked solutions; unsupervised is noticing patterns in
+a pile of unlabeled notes; reinforcement is learning to ride a bike — nobody labels each muscle
+movement, you just get the reward of staying upright (or the penalty of falling).
+
+## Technical deep dive
+
+**Supervised.** Given pairs $(x_i, y_i)$, fit $f_\theta$ so $f_\theta(x)\approx y$. Two flavors:
+*classification* (discrete $y$ — spam/not-spam) and *regression* (continuous $y$ — house price). This
+is where most of deep learning's victories live, and — crucially — **LLM pretraining is supervised**
+in disguise: the label for each position is simply "the next token," freely available from the text
+itself. That's called **self-supervision**: supervised learning where the labels are extracted from
+the unlabeled data, no human annotation needed.
+
+**Unsupervised.** Given only $x_i$, discover structure. Clustering (k-means), dimensionality
+reduction (PCA), and density estimation live here. Most relevant to agents: **representation
+learning** — learning embeddings that place similar things near each other ([[s1-m1-l3]]). The
+embeddings powering retrieval and memory ([[s5-m2-l1]]) come from this family of ideas.
+
+**Reinforcement.** An **agent** interacts with an **environment**: it observes a state $s$, takes an
+action $a$, receives a reward $r$, and transitions to a new state. It learns a **policy** $\pi(a\mid
+s)$ maximizing expected cumulative reward. This is the mathematical skeleton of *agency itself* — and
+it returns in force in [[s4-m2-l1]] (MDPs) and [[s11-m1-l1]] (RL for LLM agents). RL also powers
+alignment: RLHF fine-tunes an LLM using a reward model built from human preferences.
+
+```mermaid
+flowchart LR
+  subgraph SL["Supervised"]
+    A1["(x, y) pairs"] --> B1["learn f: x→y"]
+  end
+  subgraph UL["Unsupervised"]
+    A2["x only"] --> B2["learn structure / embeddings"]
+  end
+  subgraph RL["Reinforcement"]
+    S["state s"] --> AG["policy π"]
+    AG --> ACT["action a"]
+    ACT --> ENV[environment]
+    ENV --> R["reward r"]
+    ENV --> S
+  end
+```
+
+## Mathematical foundations
+
+Each regime is an optimization with a different objective.
+
+**Supervised** — minimize expected loss between prediction and label:
+$$ \min_\theta \; \mathbb{E}_{(x,y)}\big[\ell(f_\theta(x), y)\big]. $$
+
+**Unsupervised (e.g. maximum likelihood density estimation)** — maximize the likelihood the model
+assigns to the observed data, equivalently minimize negative log-likelihood:
+$$ \min_\theta \; \mathbb{E}_{x}\big[-\log p_\theta(x)\big]. $$
+Language-model pretraining is exactly this with $p_\theta(x)=\prod_t p_\theta(x_t\mid x_{<t})$.
+
+**Reinforcement** — maximize expected discounted return, where $\gamma\in[0,1)$ trades off immediate
+vs future reward:
+$$ \max_\pi \; \mathbb{E}_{\pi}\!\left[\sum_{t=0}^{\infty} \gamma^{t} r_t\right]. $$
+
+<Callout variant="key" title="Why this matters for agents">
+An LLM is born from (self-)supervised and unsupervised objectives, then often polished with RL
+(RLHF). When you deploy it *as an agent*, you are putting a fundamentally supervised artifact into a
+reinforcement-learning-shaped problem (acting in an environment for reward). Much of agent
+engineering is bridging that gap with scaffolding, because we usually can't retrain the model.
+</Callout>
+
+## Hands-on implementation
+
+A tiny, framework-free illustration of the *supervised* objective: fit a 1-D linear model by
+minimizing mean-squared error, using only the gradient. This previews [[s1-m2-l4]].
+
+<CodeTutorial
+  title="Supervised learning in 15 lines (NumPy)"
+  exerciseId="sl-linfit"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+
+# Data from a noisy line y = 3x + 2
+rng = np.random.default_rng(0)
+x = rng.uniform(-1, 1, size=200)
+y = 3 * x + 2 + 0.1 * rng.standard_normal(200)
+
+w, b = 0.0, 0.0
+lr = 0.1
+for step in range(500):
+    pred = w * x + b
+    # TODO: MSE loss, then its gradients wrt w and b, then a gradient-descent update
+    raise NotImplementedError
+
+print(f"learned w={w:.3f}, b={b:.3f}  (target w=3, b=2)")`}
+  solution={`import numpy as np
+
+rng = np.random.default_rng(0)
+x = rng.uniform(-1, 1, size=200)
+y = 3 * x + 2 + 0.1 * rng.standard_normal(200)
+
+w, b = 0.0, 0.0
+lr = 0.1
+for step in range(500):
+    pred = w * x + b
+    err = pred - y                      # (N,)
+    loss = np.mean(err ** 2)            # MSE
+    grad_w = 2 * np.mean(err * x)       # d loss / d w
+    grad_b = 2 * np.mean(err)           # d loss / d b
+    w -= lr * grad_w
+    b -= lr * grad_b
+
+print(f"learned w={w:.3f}, b={b:.3f}  (target w=3, b=2)")`}
+  expectedOutput={`learned w=3.006, b=2.002  (target w=3, b=2)`}
+>
+This is the supervised objective made concrete: a loss measuring prediction error, and gradient
+descent nudging parameters to reduce it. The exact decimals depend on the seed; you should recover
+roughly `w≈3, b≈2`.
+</CodeTutorial>
+
+## Real-world applications
+
+- **Supervised / self-supervised**: image classification, speech-to-text, and *LLM pretraining*.
+- **Unsupervised**: embeddings for search/recommendation, anomaly detection, topic discovery.
+- **Reinforcement**: game-playing (AlphaGo), robotics, RLHF alignment of chat models, and research on
+  training LLM agents end-to-end.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="course" title="CS229: Machine Learning" source="Stanford University" url="https://cs229.stanford.edu/">
+    The canonical course. The supervised-learning notes make the loss-minimization framing above
+    fully rigorous.
+  </Resource>
+  <Resource kind="course" title="Spinning Up in Deep RL" source="OpenAI" url="https://spinningup.openai.com/">
+    The clearest on-ramp to reinforcement learning; read "Part 1: Key Concepts in RL" to ground the
+    policy/reward framing.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["What is the label for 'predict the next token'?", "Who had to annotate it?"]} solution={"Next-token prediction is self-supervised: the label (the next token) is extracted directly from the unlabeled text, so no human annotation is needed. It's structurally supervised (there's a target per position) but the supervision is free, which is what let pretraining scale to internet-sized corpora."}>
+LLM pretraining predicts the next token. Explain why this is called *self-supervised* rather than
+purely supervised or unsupervised.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Write p_θ(x) as a product over positions.", "Take the log; a product becomes a sum."]} solution={"For an autoregressive model p_θ(x)=∏_t p_θ(x_t | x_<t), the negative log-likelihood is -log p_θ(x) = -Σ_t log p_θ(x_t | x_<t). Minimizing this averaged over the corpus is exactly minimizing the per-token cross-entropy — the LLM pretraining loss."}>
+Starting from the maximum-likelihood objective $\min_\theta \mathbb{E}_x[-\log p_\theta(x)]$ and the
+autoregressive factorization, show that LLM pretraining minimizes a sum of per-token terms.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "What distinguishes the three learning regimes?",
+      options: [
+        "The programming language used",
+        "The kind of feedback signal: labels, no labels, or rewards",
+        "Whether they use matrices",
+        "The size of the model only",
+      ],
+      answer: 1,
+      explanation: "Supervised has labels, unsupervised has none, reinforcement has rewards from an environment.",
+    },
+    {
+      prompt: "LLM pretraining is best categorized as:",
+      options: [
+        "Reinforcement learning",
+        "Self-supervised learning (labels extracted from the data itself)",
+        "Pure unsupervised clustering",
+        "Symbolic rule induction",
+      ],
+      answer: 1,
+      explanation: "The next token is a free label drawn from the unlabeled text, making it self-supervised.",
+    },
+    {
+      prompt: "Why is reinforcement learning especially relevant to agents?",
+      options: [
+        "It is the only way to multiply matrices",
+        "Its state→action→reward loop is the mathematical skeleton of acting in an environment",
+        "It removes the need for any data",
+        "It only applies to board games",
+      ],
+      answer: 1,
+      explanation: "Agency — observing, acting, and being rewarded — is exactly the RL formulation (formalized later as an MDP).",
+    },
+  ]}
+/>

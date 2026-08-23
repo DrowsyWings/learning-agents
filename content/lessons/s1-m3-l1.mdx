@@ -1,0 +1,194 @@
+## Intuitive explanation
+
+So far our networks took a fixed-size input and produced an output. But language, audio, and
+time-series are **sequences** of varying length, where *order matters* and context accumulates. "The
+movie was not good" means the opposite of "good"; you can't understand a word without the words
+before it.
+
+The classic answer was the **recurrent neural network (RNN)**: process the sequence one element at a
+time, maintaining a **hidden state** that acts as a running memory. Read a token, update the memory,
+repeat. It's an elegant idea — but it has two crippling problems that motivated the entire transformer
+revolution: it **can't look far back** (information decays), and it **can't parallelize** (each step
+waits for the previous one).
+
+## Technical deep dive
+
+An RNN maintains a hidden state $\mathbf{h}_t$ updated at each timestep from the current input
+$\mathbf{x}_t$ and the previous state:
+$$ \mathbf{h}_t = \sigma\big(W_h \mathbf{h}_{t-1} + W_x \mathbf{x}_t + \mathbf{b}\big). $$
+The same weights $W_h, W_x$ are reused at every step (weight sharing across time). The final (or
+per-step) hidden state feeds a prediction head.
+
+```mermaid
+flowchart LR
+  x1["x₁"] --> h1["h₁"]
+  h0["h₀"] --> h1
+  x2["x₂"] --> h2["h₂"]
+  h1 --> h2
+  x3["x₃"] --> h3["h₃"]
+  h2 --> h3
+  h3 --> y["output"]
+```
+
+### Problem 1: vanishing gradients over time
+
+Training an RNN means backpropagating through every timestep (**backprop through time**). The
+gradient flowing from step $t$ back to step $1$ is a product of $t-1$ Jacobians involving $W_h$. As in
+[[s1-m2-l3]], a long product of terms $<1$ vanishes toward zero — so the network effectively *can't
+learn dependencies more than a handful of steps apart*. **LSTMs** and **GRUs** add gating to create a
+protected "memory highway" that mitigates this, and they worked well enough to power a decade of NLP —
+but they only push the horizon out, they don't remove the fundamental limit.
+
+### Problem 2: inherently sequential
+
+$\mathbf{h}_t$ depends on $\mathbf{h}_{t-1}$, which depends on $\mathbf{h}_{t-2}$… You **cannot
+compute step 100 until step 99 is done**. On modern hardware built for massive parallelism (GPUs),
+this is a disaster: training is slow because the sequence dimension can't be parallelized.
+
+## Mathematical foundations
+
+Why gradients vanish or explode: unrolling the recurrence, the sensitivity of a late state to an
+early one is
+$$ \frac{\partial \mathbf{h}_t}{\partial \mathbf{h}_k} = \prod_{i=k+1}^{t} \frac{\partial \mathbf{h}_i}{\partial \mathbf{h}_{i-1}}, $$
+a product of $(t-k)$ Jacobians. If the largest singular value of these Jacobians is consistently
+$<1$, the product shrinks geometrically to $0$ (**vanishing**); if $>1$, it grows without bound
+(**exploding**). Either way, learning dependencies across long spans is numerically hopeless for a
+vanilla RNN. **Attention** ([[s1-m3-l2]]) sidesteps this entirely: it connects any two positions with
+a *single* step — a path length of $O(1)$ instead of $O(n)$ — so gradients don't have to survive a
+long multiplicative chain, and all positions are computed in parallel.
+
+<Callout variant="key" title="The one-line case for transformers">
+RNNs have $O(n)$ path length between distant tokens (gradient must survive $n$ multiplications) and
+are sequential. Self-attention has $O(1)$ path length and is fully parallel. That is *the* reason
+transformers replaced RNNs.
+</Callout>
+
+## Hands-on implementation
+
+Implement a minimal RNN forward pass and *see* the hidden state carry information — then observe how
+quickly influence decays, motivating the next lesson.
+
+<CodeTutorial
+  title="A minimal RNN forward pass (NumPy)"
+  exerciseId="rnn-forward"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+rng = np.random.default_rng(0)
+
+d_in, d_h = 4, 8
+Wx = rng.standard_normal((d_h, d_in)) * 0.3
+Wh = rng.standard_normal((d_h, d_h)) * 0.3
+b  = np.zeros(d_h)
+
+def rnn_forward(xs):
+    # xs: list of input vectors (each shape (d_in,)). Return list of hidden states.
+    h = np.zeros(d_h)
+    hs = []
+    # TODO: for each x: h = tanh(Wh @ h + Wx @ x + b); append h
+    raise NotImplementedError
+
+seq = [rng.standard_normal(d_in) for _ in range(5)]
+hs = rnn_forward(seq)
+print("num hidden states:", len(hs), "| last state norm:", round(float(np.linalg.norm(hs[-1])), 3))`}
+  solution={`import numpy as np
+rng = np.random.default_rng(0)
+
+d_in, d_h = 4, 8
+Wx = rng.standard_normal((d_h, d_in)) * 0.3
+Wh = rng.standard_normal((d_h, d_h)) * 0.3
+b  = np.zeros(d_h)
+
+def rnn_forward(xs):
+    h = np.zeros(d_h)
+    hs = []
+    for x in xs:
+        h = np.tanh(Wh @ h + Wx @ x + b)
+        hs.append(h.copy())
+    return hs
+
+seq = [rng.standard_normal(d_in) for _ in range(5)]
+hs = rnn_forward(seq)
+print("num hidden states:", len(hs), "| last state norm:", round(float(np.linalg.norm(hs[-1])), 3))
+
+# Sensitivity decays: perturb the FIRST input, measure change in the LAST state.
+seq2 = [x.copy() for x in seq]; seq2[0] = seq2[0] + 1.0
+delta = np.linalg.norm(rnn_forward(seq2)[-1] - hs[-1])
+print("influence of x0 on last state:", round(float(delta), 4))`}
+  expectedOutput={`num hidden states: 5 | last state norm: 1.xxx
+influence of x0 on last state: 0.0xxx`}
+>
+The small `influence of x0` value makes the problem tangible: by the last step, the first input barely
+registers — that's vanishing influence across time. Exact numbers depend on the seed; the point is
+how *small* it is.
+</CodeTutorial>
+
+## Real-world applications
+
+RNNs/LSTMs still appear where sequences are short, streaming, or compute is tiny (on-device keyword
+spotting, some time-series). But for language, transformers won completely — the architecture every
+LLM and agent you'll build is based on. Knowing *why* RNNs lost makes the transformer's design choices
+(attention, parallelism) feel inevitable rather than arbitrary.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="The Unreasonable Effectiveness of Recurrent Neural Networks" source="Andrej Karpathy" url="https://karpathy.github.io/2015/05/21/rnn-effectiveness/">
+    The classic, intuition-building tour of what RNNs can do — and, implicitly, where they strain.
+  </Resource>
+  <Resource kind="blog" title="Understanding LSTM Networks" source="Christopher Olah" url="https://colah.github.io/posts/2015-08-Understanding-LSTMs/">
+    The definitive visual explanation of how gating creates a protected memory path.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Think path length between token 1 and token 100.", "Think about what depends on what."]} solution={"(1) Vanishing/exploding gradients over time: the gradient from a late step to an early one is a product of many Jacobians, which shrinks (or grows) geometrically, so long-range dependencies can't be learned. (2) No parallelism: h_t depends on h_{t-1}, so timesteps must be computed in sequence, which is slow on parallel hardware. Attention fixes both with O(1) path length and full parallelism."}>
+State the two fundamental limitations of vanilla RNNs and, for each, say how self-attention avoids it.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Write ∂h_t/∂h_k as a product of per-step Jacobians.", "Consider the largest singular value of each factor."]} solution={"∂h_t/∂h_k = ∏_{i=k+1}^{t} ∂h_i/∂h_{i-1}, a product of (t−k) Jacobians. If each has spectral norm consistently below 1, the product's norm decays roughly geometrically → 0 (vanishing); if consistently above 1, it grows unboundedly (exploding). Hence gradients for long-range dependencies are numerically unstable in a vanilla RNN."}>
+Explain mathematically, using the product-of-Jacobians form, why RNN gradients vanish or explode over
+long sequences.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m3-l1-quiz"
+  questions={[
+    {
+      prompt: "What is the core mechanism of an RNN?",
+      options: [
+        "Attending to all positions simultaneously",
+        "Maintaining a hidden state updated one timestep at a time with shared weights",
+        "Convolving over the whole sequence at once",
+        "Looking up tokens in a database",
+      ],
+      answer: 1,
+      explanation: "An RNN carries a recurrent hidden state, applying the same weights at each step.",
+    },
+    {
+      prompt: "Why are RNNs slow to train on modern GPUs?",
+      options: [
+        "They use too much memory for weights",
+        "Each timestep depends on the previous one, so the sequence can't be parallelized",
+        "They require symbolic logic",
+        "They cannot represent embeddings",
+      ],
+      answer: 1,
+      explanation: "The sequential dependence h_t ← h_{t-1} prevents parallel computation across the sequence.",
+    },
+    {
+      prompt: "Self-attention's key advantage over RNNs for long-range dependencies is:",
+      options: [
+        "It uses fewer parameters always",
+        "An O(1) path length between any two positions, plus full parallelism",
+        "It eliminates the need for training",
+        "It is immune to overfitting",
+      ],
+      answer: 1,
+      explanation: "Any two tokens interact directly in one attention step, so gradients needn't survive a long multiplicative chain.",
+    },
+  ]}
+/>

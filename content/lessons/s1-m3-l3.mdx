@@ -1,0 +1,227 @@
+## Intuitive explanation
+
+Self-attention ([[s1-m3-l2]]) has a subtle blind spot: it is **permutation-invariant**. It treats the
+input as a *set* — shuffle the tokens and the attention outputs just shuffle with them. But "dog bites
+man" ≠ "man bites dog." Order carries meaning, and attention alone throws it away.
+
+The fix is **positional encoding**: add a signal to each token's embedding that tells the model *where*
+it sits in the sequence. Then a full **transformer block** wraps attention and a small MLP with two
+engineering staples — **residual connections** and **layer normalization** — that make deep stacks
+trainable. Stack dozens of these blocks and you have GPT.
+
+## Technical deep dive
+
+**Positional encoding.** The original transformer adds a fixed **sinusoidal** vector to each token
+embedding. For position $pos$ and embedding dimension index $i$ (with model size $d_{model}$):
+$$ PE_{(pos,\,2i)} = \sin\!\left(\frac{pos}{10000^{2i/d_{model}}}\right),\quad PE_{(pos,\,2i+1)} = \cos\!\left(\frac{pos}{10000^{2i/d_{model}}}\right). $$
+Each dimension is a sinusoid of a different wavelength (short wavelengths encode fine position, long
+ones encode coarse position), so the pattern is unique per position and lets the model attend by
+*relative* offset. Many modern LLMs instead use **learned** positional embeddings or **rotary
+position embeddings (RoPE)**, but the goal is identical: inject order.
+
+**The transformer block.** One block applies, to a sequence of token vectors $X$:
+$$ X' = X + \mathrm{MultiHeadAttention}(\mathrm{LN}(X)), $$
+$$ \mathrm{out} = X' + \mathrm{MLP}(\mathrm{LN}(X')), $$
+where the MLP is a two-layer network applied independently to each position (typically expanding to
+$4\times d_{model}$ and back). The two ingredients that make this trainable at depth:
+
+- **Residual connections** ($X + \ldots$): the "add" lets gradients flow straight through, skipping the
+  sublayer — directly fighting the vanishing-gradient problem ([[s1-m2-l3]]). Without residuals, deep
+  transformers don't train.
+- **Layer normalization**: normalizes each token vector to zero mean / unit variance (then rescales
+  with learned parameters), stabilizing the distribution of activations across the stack.
+
+```mermaid
+flowchart TB
+  X[token embeddings + positional encoding] --> LN1[LayerNorm]
+  LN1 --> MHA[Multi-Head Attention]
+  X --> ADD1(("＋"))
+  MHA --> ADD1
+  ADD1 --> LN2[LayerNorm]
+  LN2 --> MLP["MLP (4× then back)"]
+  ADD1 --> ADD2(("＋"))
+  MLP --> ADD2
+  ADD2 --> OUT[block output → next block]
+```
+
+### Encoder, decoder, decoder-only
+
+- **Encoder** blocks use *bidirectional* attention (every token sees every other) — good for
+  understanding tasks (BERT).
+- **Decoder** blocks use *causal/masked* attention (a token sees only earlier tokens) so they can
+  generate left-to-right — this is the GPT family.
+- Modern LLMs are overwhelmingly **decoder-only** stacks. The agents you'll build sit on top of exactly
+  this architecture.
+
+## Mathematical foundations
+
+**Why sinusoids generalize across positions.** A useful property: the encoding of position $pos+k$ is a
+**linear function** of the encoding at $pos$ (for fixed offset $k$), because
+$\sin(a+b),\cos(a+b)$ expand into linear combinations of $\sin a,\cos a,\sin b,\cos b$. This means the
+model can learn to attend "three tokens back" as a fixed linear operation that works at *any* absolute
+position — and it extrapolates to sequence lengths not seen in training (in principle). This relative-
+offset structure is why sinusoids were chosen over arbitrary fixed vectors.
+
+**LayerNorm, precisely.** For a token vector $\mathbf{x}\in\mathbb{R}^{d}$:
+$$ \mathrm{LN}(\mathbf{x}) = \gamma \odot \frac{\mathbf{x}-\mu}{\sqrt{\sigma^2+\epsilon}} + \beta,\qquad \mu=\tfrac{1}{d}\sum_i x_i,\;\; \sigma^2=\tfrac{1}{d}\sum_i (x_i-\mu)^2, $$
+with learned $\gamma,\beta\in\mathbb{R}^d$. Note it normalizes across the *feature* dimension per token
+(not across the batch), which is what makes it work for variable-length sequences.
+
+## Hands-on implementation
+
+Assemble a complete transformer block in NumPy, reusing the attention you built in [[s1-m3-l2]]. This
+is the capstone of the Stage 1 project.
+
+<CodeTutorial
+  title="A full transformer block (NumPy)"
+  exerciseId="transformer-block"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+
+def softmax(z, axis=-1):
+    z = z - z.max(axis=axis, keepdims=True); e = np.exp(z)
+    return e / e.sum(axis=axis, keepdims=True)
+
+def attention(X, Wq, Wk, Wv):
+    Q, K, V = X @ Wq, X @ Wk, X @ Wv
+    d_k = Q.shape[-1]
+    return softmax(Q @ K.T / np.sqrt(d_k)) @ V
+
+def layernorm(X, eps=1e-5):
+    mu = X.mean(axis=-1, keepdims=True)
+    var = X.var(axis=-1, keepdims=True)
+    return (X - mu) / np.sqrt(var + eps)
+
+def positional_encoding(n, d):
+    # Return (n, d) sinusoidal positional encodings.
+    # TODO: use the sin/cos formula with the 10000^{2i/d} wavelengths
+    raise NotImplementedError
+
+def transformer_block(X, Wq, Wk, Wv, W1, W2):
+    # Pre-LN block: X += attn(LN(X));  X += mlp(LN(X)); mlp = relu(x W1) W2
+    # TODO
+    raise NotImplementedError
+
+n, d = 4, 8
+rng = np.random.default_rng(0)
+X = rng.standard_normal((n, d))
+X = X + positional_encoding(n, d)
+Wq=Wk=Wv=np.eye(d); W1=rng.standard_normal((d,4*d))*0.1; W2=rng.standard_normal((4*d,d))*0.1
+print(transformer_block(X, Wq, Wk, Wv, W1, W2).shape)`}
+  solution={`import numpy as np
+
+def softmax(z, axis=-1):
+    z = z - z.max(axis=axis, keepdims=True); e = np.exp(z)
+    return e / e.sum(axis=axis, keepdims=True)
+
+def attention(X, Wq, Wk, Wv):
+    Q, K, V = X @ Wq, X @ Wk, X @ Wv
+    d_k = Q.shape[-1]
+    return softmax(Q @ K.T / np.sqrt(d_k)) @ V
+
+def layernorm(X, eps=1e-5):
+    mu = X.mean(axis=-1, keepdims=True)
+    var = X.var(axis=-1, keepdims=True)
+    return (X - mu) / np.sqrt(var + eps)
+
+def positional_encoding(n, d):
+    pos = np.arange(n)[:, None]              # (n,1)
+    i = np.arange(d)[None, :]                # (1,d)
+    angle = pos / np.power(10000, (2 * (i // 2)) / d)
+    pe = np.zeros((n, d))
+    pe[:, 0::2] = np.sin(angle[:, 0::2])
+    pe[:, 1::2] = np.cos(angle[:, 1::2])
+    return pe
+
+def transformer_block(X, Wq, Wk, Wv, W1, W2):
+    X = X + attention(layernorm(X), Wq, Wk, Wv)   # residual 1
+    h = np.maximum(0, layernorm(X) @ W1) @ W2      # position-wise MLP
+    X = X + h                                      # residual 2
+    return X
+
+n, d = 4, 8
+rng = np.random.default_rng(0)
+X = rng.standard_normal((n, d))
+X = X + positional_encoding(n, d)
+Wq=Wk=Wv=np.eye(d); W1=rng.standard_normal((d,4*d))*0.1; W2=rng.standard_normal((4*d,d))*0.1
+out = transformer_block(X, Wq, Wk, Wv, W1, W2)
+print("output shape:", out.shape)             # (4, 8) — same as input
+print("row norms finite:", bool(np.isfinite(out).all()))`}
+  expectedOutput={`output shape: (4, 8)
+row norms finite: True`}
+>
+The block preserves the input shape `(n, d)` — that's what lets you stack many blocks. The two
+`X + ...` lines are the residual connections; removing them is the fastest way to make a deep stack
+untrainable.
+</CodeTutorial>
+
+## Real-world applications
+
+This block, stacked 12–120+ times with learned weights, *is* a GPT-style model. Variations you'll meet:
+pre-LN vs post-LN placement, RoPE instead of sinusoids, grouped-query attention, and SwiGLU MLPs — but
+the skeleton (attention + MLP + residual + norm) is universal. Everything in Stages 2–11 runs on top of
+this.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="The Annotated Transformer" source="Harvard NLP" url="https://nlp.seas.harvard.edu/annotated-transformer/">
+    A line-by-line, runnable implementation of the full transformer paired with the paper's text.
+  </Resource>
+  <Resource kind="blog" title="Transformer Architecture: The Positional Encoding" source="Amirhossein Kazemnejad" url="https://kazemnejad.com/blog/transformer_architecture_positional_encoding/">
+    The deepest accessible explanation of *why* the sinusoidal scheme has its relative-offset property.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["What does attention treat its input as?", "Shuffle the tokens — what changes?"]} solution={"Self-attention is permutation-invariant: it treats tokens as a set, so without positional information 'dog bites man' and 'man bites dog' produce the same (merely reordered) representations, losing word order. Positional encodings add a position-dependent signal to each token embedding so the model can distinguish positions and learn order-sensitive relationships."}>
+Explain why self-attention needs positional encodings at all, using a concrete word-order example.
+</Exercise>
+
+<Exercise kind="architecture" difficulty="hard" hints={["What do residuals do for gradient flow?", "Recall the vanishing-gradient lesson."]} solution={"Residual connections add the sublayer's input to its output (X + f(X)), creating an identity 'shortcut' so the gradient has a direct path (∂/∂X of X is 1) that bypasses the sublayer. In a deep stack this prevents the gradient from vanishing through dozens of layers, keeping early layers trainable. LayerNorm complements this by stabilizing activation scale. Remove residuals and deep transformers fail to train."}>
+Explain why removing the residual connections makes a deep transformer untrainable, tying it to the
+vanishing-gradient analysis from [[s1-m2-l3]].
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m3-l3-quiz"
+  questions={[
+    {
+      prompt: "Why does a transformer need positional encodings?",
+      options: [
+        "To reduce the parameter count",
+        "Because self-attention is permutation-invariant and would otherwise ignore word order",
+        "To make attention causal",
+        "To normalize the embeddings",
+      ],
+      answer: 1,
+      explanation: "Attention treats input as a set; positional encodings inject order information.",
+    },
+    {
+      prompt: "What is the primary purpose of residual connections in a transformer block?",
+      options: [
+        "To add nonlinearity",
+        "To provide a gradient shortcut so deep stacks remain trainable",
+        "To tokenize the input",
+        "To compute attention scores",
+      ],
+      answer: 1,
+      explanation: "The additive skip path lets gradients flow directly, countering vanishing gradients at depth.",
+    },
+    {
+      prompt: "A decoder-only (GPT-style) block differs from an encoder block mainly in that it:",
+      options: [
+        "Uses no MLP",
+        "Uses causal (masked) attention so each token sees only earlier tokens",
+        "Does not use layer normalization",
+        "Cannot be stacked",
+      ],
+      answer: 1,
+      explanation: "Causal masking enables left-to-right generation; it's the core of GPT-family models.",
+    },
+  ]}
+/>

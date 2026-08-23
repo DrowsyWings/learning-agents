@@ -1,0 +1,239 @@
+## Intuitive explanation
+
+Forward propagation gives a prediction and a loss. **Backpropagation** answers the follow-up
+question: *"How should I nudge each of the millions of weights to make the loss smaller?"* It computes
+the gradient of the loss with respect to every parameter.
+
+The key insight is that a neural network is a big **composition** of functions, and the chain rule
+tells you how to differentiate compositions. Backprop is just the chain rule applied systematically,
+**from the output backward to the inputs**, reusing intermediate results so the whole thing costs
+about the same as one forward pass. It is not magic and not approximate — it computes exact
+gradients.
+
+<Callout variant="key" title="One idea to hold onto">
+Backprop sends an "error signal" backward through the network. At each layer it asks: *given how much
+the loss cares about my output, how much does it care about my weights, and how much error do I pass
+further back?* Two multiplications per layer, done in reverse.
+</Callout>
+
+## Technical deep dive
+
+Consider a 2-layer MLP with ReLU hidden layer and a softmax + cross-entropy output, batch of $N$
+examples (rows). Forward:
+
+$$ Z_1 = XW_1^\top + \mathbf{b}_1,\quad A_1 = \mathrm{ReLU}(Z_1),\quad Z_2 = A_1 W_2^\top + \mathbf{b}_2,\quad P = \mathrm{softmax}(Z_2). $$
+
+Loss is mean cross-entropy against one-hot labels $Y$.
+
+Backward pass (deriving each gradient):
+
+1. **Output logits.** From [[s1-m2-l2]], the softmax-CE gradient is predicted minus target. Averaged
+   over the batch:
+   $$ dZ_2 = \frac{1}{N}(P - Y). $$
+2. **Second layer weights/bias.** Since $Z_2 = A_1 W_2^\top + \mathbf b_2$:
+   $$ dW_2 = dZ_2^\top A_1,\qquad d\mathbf{b}_2 = \textstyle\sum_{\text{rows}} dZ_2. $$
+3. **Backprop into the hidden activations:**
+   $$ dA_1 = dZ_2\, W_2. $$
+4. **Through the ReLU.** ReLU's derivative is $1$ where its input was positive, else $0$ — so we mask:
+   $$ dZ_1 = dA_1 \odot \mathbf{1}[Z_1 > 0]. $$
+5. **First layer weights/bias:**
+   $$ dW_1 = dZ_1^\top X,\qquad d\mathbf{b}_1 = \textstyle\sum_{\text{rows}} dZ_1. $$
+
+Then each parameter steps down its gradient: $W \leftarrow W - \eta\, dW$ ([[s1-m2-l4]]).
+
+```mermaid
+flowchart RL
+  L["loss"] --> dZ2["dZ2 = (P − Y)/N"]
+  dZ2 --> dW2["dW2 = dZ2ᵀ·A1"]
+  dZ2 --> dA1["dA1 = dZ2·W2"]
+  dA1 --> dZ1["dZ1 = dA1 ⊙ 1[Z1>0]"]
+  dZ1 --> dW1["dW1 = dZ1ᵀ·X"]
+```
+
+## Mathematical foundations
+
+Backprop is the **chain rule** on a computation graph. For a composition $\mathcal{L}=f(g(h(x)))$,
+$$ \frac{\partial \mathcal{L}}{\partial x} = \frac{\partial f}{\partial g}\cdot\frac{\partial g}{\partial h}\cdot\frac{\partial h}{\partial x}. $$
+A network is exactly this, with each layer a stage. Computing the product **right-to-left** (output
+to input) means every stage multiplies a vector/matrix of "incoming gradient" by its local
+derivative and passes the result on — reusing the forward pass's stored activations. This **reverse-mode
+automatic differentiation** computes the gradient of a scalar loss w.r.t. all parameters in a single
+backward sweep, costing $O(1)$ forward passes rather than one per parameter (which naive finite
+differences would need).
+
+### Vanishing and exploding gradients
+
+Because gradients are products of many per-layer terms, deep networks can suffer: if each term is
+$<1$, the product shrinks toward zero (**vanishing** — early layers barely learn); if each is $>1$, it
+blows up (**exploding**). ReLU (gradient exactly 1 on the active side) mitigates vanishing versus
+sigmoid; residual connections ([[s1-m3-l3]]) and normalization are the other standard fixes. This is
+also precisely why RNNs struggle with long sequences ([[s1-m3-l1]]).
+
+## Hands-on implementation
+
+Train a 2-layer MLP **from scratch** — forward and backward by hand — to classify a toy 2-D dataset.
+This is Milestone work toward understanding every model in the curriculum.
+
+<CodeTutorial
+  title="A 2-layer MLP with hand-written backprop (NumPy)"
+  exerciseId="mlp-backprop"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+rng = np.random.default_rng(0)
+
+# Two Gaussian blobs → binary classification (C=2 classes).
+N = 400
+X0 = rng.standard_normal((N // 2, 2)) + np.array([-2, -2])
+X1 = rng.standard_normal((N // 2, 2)) + np.array([ 2,  2])
+X = np.vstack([X0, X1])
+y = np.array([0] * (N // 2) + [1] * (N // 2))
+Y = np.eye(2)[y]                       # one-hot (N, 2)
+
+h = 16
+W1 = rng.standard_normal((h, 2)) * 0.5; b1 = np.zeros(h)
+W2 = rng.standard_normal((2, h)) * 0.5; b2 = np.zeros(2)
+
+def softmax(Z):
+    Z = Z - Z.max(axis=1, keepdims=True)
+    e = np.exp(Z); return e / e.sum(axis=1, keepdims=True)
+
+lr = 0.1
+for step in range(2001):
+    # ---- forward ----
+    # TODO: Z1, A1 (relu), Z2, P (softmax)
+    # ---- loss ----
+    # TODO: mean cross-entropy
+    # ---- backward ----
+    # TODO: dZ2, dW2, db2, dA1, dZ1, dW1, db1  (see the derivation)
+    # ---- update ----
+    # TODO: gradient-descent step on W1,b1,W2,b2
+    raise NotImplementedError`}
+  solution={`import numpy as np
+rng = np.random.default_rng(0)
+
+N = 400
+X0 = rng.standard_normal((N // 2, 2)) + np.array([-2, -2])
+X1 = rng.standard_normal((N // 2, 2)) + np.array([ 2,  2])
+X = np.vstack([X0, X1])
+y = np.array([0] * (N // 2) + [1] * (N // 2))
+Y = np.eye(2)[y]
+
+h = 16
+W1 = rng.standard_normal((h, 2)) * 0.5; b1 = np.zeros(h)
+W2 = rng.standard_normal((2, h)) * 0.5; b2 = np.zeros(2)
+
+def softmax(Z):
+    Z = Z - Z.max(axis=1, keepdims=True)
+    e = np.exp(Z); return e / e.sum(axis=1, keepdims=True)
+
+lr = 0.1
+for step in range(2001):
+    # forward
+    Z1 = X @ W1.T + b1
+    A1 = np.maximum(0, Z1)
+    Z2 = A1 @ W2.T + b2
+    P  = softmax(Z2)
+    # loss (mean cross-entropy)
+    loss = -np.mean(np.log(P[np.arange(N), y] + 1e-12))
+    # backward
+    dZ2 = (P - Y) / N              # (N,2)
+    dW2 = dZ2.T @ A1              # (2,h)
+    db2 = dZ2.sum(axis=0)
+    dA1 = dZ2 @ W2               # (N,h)
+    dZ1 = dA1 * (Z1 > 0)         # ReLU mask
+    dW1 = dZ1.T @ X              # (h,2)
+    db1 = dZ1.sum(axis=0)
+    # update
+    W1 -= lr * dW1; b1 -= lr * db1
+    W2 -= lr * dW2; b2 -= lr * db2
+    if step % 500 == 0:
+        acc = (P.argmax(1) == y).mean()
+        print(f"step {step:4d}  loss {loss:.4f}  acc {acc:.3f}")`}
+  expectedOutput={`step    0  loss 0.80xx  acc 0.5xx
+step  500  loss 0.03xx  acc 1.000
+step 1000  loss 0.01xx  acc 1.000
+step 1500  loss 0.01xx  acc 1.000
+step 2000  loss 0.00xx  acc 1.000`}
+>
+Your exact decimals will differ slightly by platform, but the **pattern is the contract**: loss
+falls steadily and accuracy climbs to ~1.0 on these well-separated blobs. If your loss is flat,
+your gradients are wrong — re-derive `dZ2` and the ReLU mask first.
+</CodeTutorial>
+
+<Callout variant="tip" title="Gradient-checking (debugging superpower)">
+To verify hand-written gradients, compare each analytic gradient to a finite-difference estimate
+$\frac{\mathcal L(\theta+\epsilon)-\mathcal L(\theta-\epsilon)}{2\epsilon}$ for tiny $\epsilon$. If
+they match to ~6 decimal places, your backprop is correct. This catches almost every backprop bug.
+</Callout>
+
+## Real-world applications
+
+Every framework (PyTorch, JAX, TensorFlow) automates exactly this as **autograd** — building the
+computation graph and running reverse-mode differentiation. Knowing what's under the hood lets you
+debug exploding losses, read error messages about shapes/`requires_grad`, and understand why certain
+architectures (residuals, normalization) exist at all.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="course" title="CS231n: Backpropagation, Intuitions" source="Stanford University" url="https://cs231n.github.io/optimization-2/">
+    The clearest written derivation of backprop as local gradient flow on a computation graph.
+  </Resource>
+  <Resource kind="repo" title="micrograd" source="Andrej Karpathy (GitHub)" url="https://github.com/karpathy/micrograd">
+    A ~100-line scalar autograd engine. Reading it makes reverse-mode differentiation click.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="hard" hints={["Start from dZ2 = (P−Y)/N given from softmax-CE.", "Z2 = A1 W2ᵀ + b2 — differentiate wrt W2 and A1.", "ReLU'(z) = 1[z>0]."]} solution={"Given dZ2=(P−Y)/N: since Z2=A1 W2ᵀ+b2, ∂Z2/∂W2 gives dW2=dZ2ᵀ·A1 and db2=Σ_rows dZ2; propagating to A1 gives dA1=dZ2·W2. Through ReLU, dZ1=dA1⊙1[Z1>0]. Finally Z1=X W1ᵀ+b1 gives dW1=dZ1ᵀ·X and db1=Σ_rows dZ1. Each step is the chain rule times the layer's local derivative."}>
+Derive every gradient (`dW2, db2, dA1, dZ1, dW1, db1`) for the 2-layer MLP from `dZ2 = (P−Y)/N`,
+justifying each with the chain rule and the relevant forward equation.
+</Exercise>
+
+<Exercise kind="debugging" difficulty="medium" hints={["What is ReLU's derivative where Z1 ≤ 0?", "What happens to dZ1 if you forget the mask?"]} solution={"Forgetting the ReLU mask (using dZ1 = dA1 directly) back-propagates gradient through units that were inactive in the forward pass, so the computed gradient no longer matches the actual function the network computed. Training may still partially work but gradients are wrong; gradient-checking against finite differences would reveal mismatches on examples where some hidden units were clamped to 0."}>
+A classmate's backprop omits the `(Z1 > 0)` mask on `dZ1`. Explain exactly what's wrong and how
+gradient-checking would catch it.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m2-l3-quiz"
+  questions={[
+    {
+      prompt: "Backpropagation is fundamentally:",
+      options: [
+        "A random search over weights",
+        "The chain rule applied in reverse across the network's computation graph",
+        "A way to approximate gradients with noise",
+        "Only applicable to linear models",
+      ],
+      answer: 1,
+      explanation: "It's exact reverse-mode automatic differentiation — the chain rule, output to input.",
+    },
+    {
+      prompt: "Why does backprop compute all parameter gradients in roughly one forward pass worth of compute?",
+      options: [
+        "It skips most layers",
+        "Reverse-mode AD reuses stored activations and multiplies local derivatives in a single backward sweep",
+        "It only updates one weight at a time",
+        "It uses finite differences",
+      ],
+      answer: 1,
+      explanation: "Reverse-mode differentiation shares intermediate results, unlike per-parameter finite differences.",
+    },
+    {
+      prompt: "Vanishing gradients in deep networks arise because:",
+      options: [
+        "The learning rate is always too high",
+        "Gradients are products of many per-layer terms; terms < 1 drive the product toward zero",
+        "ReLU has no derivative",
+        "Cross-entropy is unbounded",
+      ],
+      answer: 1,
+      explanation: "Multiplicative gradient flow shrinks when factors are <1; ReLU, residuals, and normalization mitigate it.",
+    },
+  ]}
+/>

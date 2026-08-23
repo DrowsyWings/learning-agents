@@ -1,0 +1,166 @@
+## Intuitive explanation
+
+There are two fundamentally different ways to make a computer "intelligent."
+
+The first is to **write down the rules yourself**. If you want a program that diagnoses a disease,
+you sit with doctors, extract their if-then knowledge, and encode it: *if fever AND rash AND … then
+measles*. This is **symbolic AI** (often called GOFAI — "Good Old-Fashioned AI"). The machine
+manipulates human-readable symbols according to human-written logic.
+
+The second is to **show the computer examples and let it find the rules**. You hand it ten thousand
+labeled patient records and say "figure out the pattern." It fits a mathematical function that maps
+symptoms to diagnoses. This is **statistical (machine-learning) AI**. Nobody writes the rules; they
+are *estimated from data*.
+
+<Callout variant="key" title="The core distinction">
+Symbolic AI encodes **knowledge as explicit rules**. Statistical AI encodes knowledge as
+**parameters of a function fit to data**. LLMs and the agents you'll build sit firmly in the
+statistical camp — but, as you'll see, they increasingly borrow symbolic ideas (tools, planners,
+logic) on top.
+</Callout>
+
+## Technical deep dive
+
+**Symbolic systems** represent the world as symbols and relations, and reason with explicit
+operations: search, logical inference, constraint satisfaction, production rules. Their great
+strength is **transparency and compositionality** — you can read exactly why the system concluded
+what it did, and rules combine predictably. Their fatal weakness is the **knowledge-acquisition
+bottleneck**: the real world is too messy and too large to hand-encode. How do you write a rule for
+"this photo contains a cat"? You can't enumerate the pixels.
+
+**Statistical systems** sidestep this by treating intelligence as **function approximation**. Given
+inputs $x$ and desired outputs $y$, learn a function $f_\theta$ (parameterized by weights $\theta$)
+so that $f_\theta(x)\approx y$ across many examples. The "knowledge" lives in the millions or
+billions of numbers in $\theta$. This scales with data and compute instead of human labor — which
+is exactly why it won once both became abundant.
+
+```mermaid
+flowchart TB
+  subgraph Symbolic["Symbolic AI"]
+    H[Human experts] -->|hand-write rules| R[Rule base]
+    R --> I[Logical inference engine]
+    I --> O1[Answer + explanation]
+  end
+  subgraph Statistical["Statistical AI"]
+    D[Large labeled dataset] -->|training / optimization| M["Parameters θ of f"]
+    M --> P[f_θ x → prediction]
+  end
+```
+
+The modern LLM is the statistical approach taken to an extreme: a function with hundreds of billions
+of parameters, fit to a large fraction of the public internet, approximating "given this text, what
+text comes next." Everything an agent does — reasoning, tool use, planning — is coaxed out of that
+one learned function.
+
+### Where the paradigms meet
+
+The dichotomy is not a war with a winner; the frontier is **neuro-symbolic**. Agents are the clearest
+example: a statistical core (the LLM) is wrapped in symbolic machinery — a tool interface, a planner,
+a verifier, explicit memory. The LLM supplies flexible pattern-matching; the symbolic scaffolding
+supplies reliability, structure, and the ability to *act*. Keep this lens; it explains most agent
+architecture decisions later in the curriculum ([[s3-m1-l1]]).
+
+## Mathematical foundations
+
+Statistical learning rests on one assumption: data is drawn from some unknown distribution
+$p(x, y)$, and we want a function that does well *on average* under it. We measure "doing well" with a
+**loss** $\ell(f_\theta(x), y)$ and seek parameters minimizing the expected (true) risk:
+
+$$
+\theta^\star = \arg\min_\theta \; \mathbb{E}_{(x,y)\sim p}\big[\ell(f_\theta(x), y)\big].
+$$
+
+We can't compute that expectation (we don't know $p$), so we minimize the **empirical risk** over our
+$N$ training examples instead:
+
+$$
+\hat{\theta} = \arg\min_\theta \; \frac{1}{N}\sum_{i=1}^{N} \ell\big(f_\theta(x_i), y_i\big).
+$$
+
+This single substitution — true risk → empirical risk — is the mathematical heart of all the machine
+learning in this curriculum. Everything else (backprop, optimizers, regularization) is machinery for
+solving that minimization well and making the solution **generalize** beyond the $N$ examples.
+
+## Real-world applications
+
+- **Symbolic, still winning**: SAT/SMT solvers, compilers, theorem provers, and the planners inside
+  agents are symbolic — precise, verifiable, exact.
+- **Statistical, dominant in perception/language**: vision, speech, translation, and of course LLMs.
+- **Neuro-symbolic, the agent frontier**: an LLM that writes and runs code, calls a calculator, or
+  queries a database is literally combining a statistical core with symbolic tools.
+
+## External resources
+
+<ResourceList>
+  <Resource
+    kind="course"
+    title="CS221: Artificial Intelligence — Principles and Techniques"
+    source="Stanford University"
+    url="https://stanford-cs221.github.io/"
+  >
+    A rigorous survey spanning both paradigms (search/logic and learning). Skim the overview to see
+    how the field organizes itself.
+  </Resource>
+  <Resource
+    kind="blog"
+    title="A Few Useful Things to Know about Machine Learning"
+    source="Pedro Domingos (CACM)"
+    url="https://homes.cs.washington.edu/~pedrod/papers/cacm12.pdf"
+  >
+    A classic, highly readable paper on what statistical learning really buys you (and its pitfalls).
+    Read it early — it pays off for the whole stage.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Think about who supplies the knowledge in each.", "Where does debugging happen — in rules or in data/parameters?"]} solution={"Symbolic: knowledge is explicit rules written by humans; transparent and compositional but limited by the knowledge-acquisition bottleneck and brittleness on messy inputs. Statistical: knowledge is parameters fit to data; scales with data/compute and handles perception, but is opaque and can fail unpredictably off-distribution. Agents combine both: LLM core + symbolic tools/planner."}>
+In two or three sentences each, contrast symbolic and statistical AI along: (a) where the knowledge
+comes from, (b) their main strength, and (c) their main weakness. Then state which an agent uses.
+</Exercise>
+
+<Exercise kind="architecture" difficulty="medium" hints={["Which part is fuzzy pattern-matching? Which part needs to be exact?", "Map each to symbolic vs statistical."]} solution={"Statistical (LLM) handles reading the email and drafting intent; symbolic handles the exact, verifiable steps: a calendar API tool, a conflict-checking rule, and a confirmation step. A neuro-symbolic split uses the LLM to interpret/generate and tools+rules to act reliably."}>
+You're designing an agent that schedules meetings from email. Which sub-problems should be handled
+statistically (by the LLM) and which symbolically (by tools/rules), and why?
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "What primarily caused the shift from symbolic to statistical AI for perception and language tasks?",
+      options: [
+        "Symbolic logic was proven mathematically incorrect",
+        "The knowledge-acquisition bottleneck made hand-writing rules infeasible, while data and compute became abundant",
+        "Statistical methods require no mathematics",
+        "Symbolic systems cannot run on modern hardware",
+      ],
+      answer: 1,
+      explanation: "Hand-encoding rules doesn't scale to messy real-world perception; statistical function approximation scales with data and compute, which became plentiful.",
+    },
+    {
+      prompt: "In statistical learning, where does the 'knowledge' reside?",
+      options: [
+        "In a human-written rule base",
+        "In the parameters θ of a function fit to data",
+        "In the loss function alone",
+        "In the training data, which the model memorizes verbatim",
+      ],
+      answer: 1,
+      explanation: "Knowledge is encoded in the learned parameters θ; the data and loss are the means by which θ is estimated.",
+    },
+    {
+      prompt: "Why are modern AI agents described as neuro-symbolic?",
+      options: [
+        "They avoid neural networks entirely",
+        "They pair a statistical LLM core with symbolic scaffolding (tools, planners, verifiers)",
+        "They only use symbolic logic",
+        "They replace parameters with hand-written rules",
+      ],
+      answer: 1,
+      explanation: "Agents wrap a statistical LLM in symbolic machinery to gain structure, reliability, and the ability to act.",
+    },
+  ]}
+/>

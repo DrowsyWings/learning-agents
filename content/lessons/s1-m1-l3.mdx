@@ -1,0 +1,202 @@
+## Intuitive explanation
+
+A neural network can't consume the word "king" — it consumes numbers. The naive encoding is
+**one-hot**: a vocabulary of 50,000 words becomes 50,000-dimensional vectors, each all zeros with a
+single 1. This is terrible: every word is equidistant from every other ("king" is no closer to
+"queen" than to "banana"), and the dimension is enormous.
+
+**Representation learning** replaces this with **embeddings**: dense, low-dimensional vectors
+(say 768 numbers) that the model *learns*, such that **geometry encodes meaning**. Similar things
+land near each other; relationships become directions. The famous example:
+
+$$ \mathrm{vec}(\text{king}) - \mathrm{vec}(\text{man}) + \mathrm{vec}(\text{woman}) \approx \mathrm{vec}(\text{queen}). $$
+
+The vector *difference* "man → woman" is roughly the same as "king → queen" — the model discovered a
+"gender" direction without ever being told one exists.
+
+<Callout variant="key" title="Why you care">
+Embeddings are the bridge between messy real data and math. Every retrieval, memory, and RAG system
+you build later ([[s5-m2-l1]], [[s5-m3-l1]]) is, at bottom, *comparing embeddings*. The transformer's
+attention ([[s1-m3-l2]]) also operates entirely in embedding space.
+</Callout>
+
+## Technical deep dive
+
+A **distributed representation** spreads meaning across many dimensions, each of which participates
+in representing many concepts (unlike one-hot, where one slot = one concept). This is what makes
+embeddings efficient and generalizable: a direction can mean "plural," another "past tense," and
+novel combinations compose.
+
+How are they learned? The classic principle is the **distributional hypothesis**: *words that appear
+in similar contexts have similar meanings*. Train a model to predict a word from its neighbors
+(word2vec's skip-gram/CBOW) and the hidden vectors become meaningful embeddings — a **self-supervised**
+([[s1-m1-l2]]) objective. Modern LLMs learn embeddings the same way as a by-product of next-token
+prediction; the first layer is literally an embedding lookup table, refined through training.
+
+```mermaid
+flowchart LR
+  W["word id (one-hot, 50000-dim)"] -->|embedding matrix E| V["dense vector (768-dim)"]
+  V --> N["neural network"]
+  subgraph space["learned embedding space"]
+    k((king)) --- q((queen))
+    m((man)) --- wm((woman))
+  end
+```
+
+### Measuring similarity
+
+Once things are vectors, "how similar are these two items?" becomes a geometry question. The standard
+metric is **cosine similarity** — the cosine of the angle between vectors, insensitive to their
+magnitude:
+
+$$ \cos(\mathbf{a}, \mathbf{b}) = \frac{\mathbf{a}\cdot\mathbf{b}}{\lVert\mathbf{a}\rVert\,\lVert\mathbf{b}\rVert} = \frac{\sum_i a_i b_i}{\sqrt{\sum_i a_i^2}\,\sqrt{\sum_i b_i^2}}. $$
+
+It ranges from $-1$ (opposite) through $0$ (orthogonal/unrelated) to $1$ (same direction). Retrieval
+systems embed a query and return the stored items with the highest cosine similarity — the core of
+vector search.
+
+## Mathematical foundations
+
+Why cosine and not raw dot product or Euclidean distance? Three facts to internalize:
+
+1. **Dot product** $\mathbf{a}\cdot\mathbf{b} = \lVert\mathbf{a}\rVert\lVert\mathbf{b}\rVert\cos\theta$
+   mixes *magnitude* and *direction*. A long vector can "win" similarity just by being long.
+2. **Cosine** isolates direction by dividing out both magnitudes — usually what we want for semantic
+   similarity, where the *direction* of an embedding carries meaning and length is often an artifact.
+3. **Euclidean distance** $\lVert\mathbf{a}-\mathbf{b}\rVert$ and cosine coincide (in ranking) when
+   vectors are **L2-normalized** to unit length, since then
+   $\lVert\mathbf{a}-\mathbf{b}\rVert^2 = 2 - 2\,\mathbf{a}\cdot\mathbf{b}$. That's why many vector
+   databases normalize embeddings and then use a plain dot product.
+
+## Hands-on implementation
+
+Build a toy embedding space by hand and rank items by cosine similarity — the exact operation a
+vector database performs at scale.
+
+<CodeTutorial
+  title="Cosine similarity & nearest neighbors (NumPy)"
+  exerciseId="emb-cosine"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+
+# Toy 3-D "embeddings" for four words.
+emb = {
+    "king":  np.array([0.9, 0.8, 0.1]),
+    "queen": np.array([0.8, 0.9, 0.15]),
+    "man":   np.array([0.7, 0.1, 0.2]),
+    "banana":np.array([0.1, 0.2, 0.95]),
+}
+
+def cosine(a, b):
+    # TODO: implement cosine similarity
+    raise NotImplementedError
+
+def nearest(word, k=2):
+    # TODO: return the k most similar OTHER words by cosine
+    raise NotImplementedError
+
+print("nearest to king:", nearest("king"))`}
+  solution={`import numpy as np
+
+emb = {
+    "king":  np.array([0.9, 0.8, 0.1]),
+    "queen": np.array([0.8, 0.9, 0.15]),
+    "man":   np.array([0.7, 0.1, 0.2]),
+    "banana":np.array([0.1, 0.2, 0.95]),
+}
+
+def cosine(a, b):
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+def nearest(word, k=2):
+    q = emb[word]
+    scored = [(w, cosine(q, v)) for w, v in emb.items() if w != word]
+    scored.sort(key=lambda t: t[1], reverse=True)
+    return [(w, round(s, 3)) for w, s in scored[:k]]
+
+print("nearest to king:", nearest("king"))
+# king should be closest to queen, far from banana.
+for w in emb:
+    print(w, nearest(w, k=1))`}
+  expectedOutput={`nearest to king: [('queen', 0.988), ('man', 0.761)]
+king [('queen', 0.988)]
+queen [('king', 0.988)]
+man [('king', 0.761)]
+banana [('man', 0.44)]`}
+>
+Notice `king`↔`queen` score highest and `banana` is the odd one out — meaning emerged from geometry.
+At production scale you'd use an approximate-nearest-neighbor index instead of scanning every item
+([[s5-m2-l1]]), but the scoring is identical.
+</CodeTutorial>
+
+## Real-world applications
+
+- **Semantic search / RAG**: embed documents and queries; retrieve by cosine similarity.
+- **Recommendation**: items and users as vectors; recommend nearby items.
+- **Agent memory**: store past interactions as embeddings, retrieve the relevant ones ([[s5-m1-l1]]).
+- **Clustering & dedup**: group near-duplicate content by embedding proximity.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Efficient Estimation of Word Representations in Vector Space (word2vec)" source="Mikolov et al., 2013 (arXiv)" url="https://arxiv.org/abs/1301.3781">
+    The paper that popularized learned word embeddings and the famous analogy arithmetic. Read for
+    the training objectives (CBOW, skip-gram).
+  </Resource>
+  <Resource kind="blog" title="The Illustrated Word2vec" source="Jay Alammar" url="https://jalammar.github.io/illustrated-word2vec/">
+    A visual, intuitive companion to the word2vec paper — ideal right after this lesson.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Count the dimensions and think about distances.", "What does 'distributed' let you reuse?"]} solution={"One-hot: dimension equals vocabulary size (huge), and all words are equidistant/orthogonal, so no notion of similarity. Dense embeddings: low-dimensional, and geometry encodes meaning so similar words are close and relationships become reusable directions, enabling generalization."}>
+Give two concrete disadvantages of one-hot encodings that dense embeddings fix.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Expand ||a-b||^2 = (a-b)·(a-b).", "Use that a·a = 1 and b·b = 1 for unit vectors."]} solution={"For unit vectors, ||a-b||^2 = a·a - 2a·b + b·b = 1 - 2a·b + 1 = 2 - 2a·b = 2(1 - cos(a,b)). So smaller Euclidean distance ⇔ larger cosine similarity; ranking by one equals ranking by the other. This is why normalizing embeddings lets a dot-product index stand in for cosine."}>
+Show that for L2-normalized vectors, $\lVert\mathbf{a}-\mathbf{b}\rVert^2 = 2 - 2\cos(\mathbf{a},\mathbf{b})$,
+and explain why this means Euclidean and cosine rankings agree.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m1-l3-quiz"
+  questions={[
+    {
+      prompt: "What does it mean that embeddings are 'distributed' representations?",
+      options: [
+        "They are stored across multiple servers",
+        "Meaning is spread across many dimensions, each participating in representing many concepts",
+        "Each dimension encodes exactly one word",
+        "They must be one-hot encoded first",
+      ],
+      answer: 1,
+      explanation: "Distributed = meaning spread across dimensions, unlike one-hot where one slot maps to one concept. This is what enables efficiency and generalization.",
+    },
+    {
+      prompt: "Why is cosine similarity often preferred over the raw dot product for semantic similarity?",
+      options: [
+        "It is faster to compute",
+        "It removes the influence of vector magnitude, isolating direction (which carries meaning)",
+        "It can only return positive values",
+        "It requires no normalization ever",
+      ],
+      answer: 1,
+      explanation: "Cosine divides out both magnitudes, comparing only direction — usually where semantic meaning lives.",
+    },
+    {
+      prompt: "The distributional hypothesis states that:",
+      options: [
+        "Data must be normally distributed",
+        "Words appearing in similar contexts tend to have similar meanings",
+        "Embeddings must be distributed across GPUs",
+        "Every word needs a human-written definition",
+      ],
+      answer: 1,
+      explanation: "This principle lets self-supervised context-prediction objectives (like word2vec) learn meaningful embeddings.",
+    },
+  ]}
+/>

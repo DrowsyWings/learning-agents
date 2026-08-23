@@ -1,0 +1,288 @@
+## Intuitive explanation
+
+Imagine reading the sentence *"The animal didn't cross the street because **it** was too tired."*
+To resolve what **it** refers to, your mind doesn't process words in isolation — it lets *it*
+"look back" at every other word and pay the most attention to **animal**. Self-attention is
+exactly this mechanism, made differentiable: every token builds a new representation of itself by
+**selectively mixing in information from every other token**, weighting each by relevance.
+
+The genius is that relevance is *learned* and *content-based*: the model decides, from the
+vectors themselves, how much each token should attend to each other token. No recurrence, no fixed
+window — every position can reach every other position in a single step. That is what let
+transformers replace RNNs (see [[s1-m3-l1]]).
+
+<Callout variant="key" title="One-sentence version">
+Self-attention re-expresses each token as a **weighted average of all tokens' value vectors**,
+where the weights come from the **similarity between that token's query and every token's key**.
+</Callout>
+
+## Technical deep dive
+
+Each input token is a vector of dimension $d_{model}$. Self-attention first projects every token
+into three different spaces using learned weight matrices:
+
+- **Query** ($Q$) — "what am I looking for?"
+- **Key** ($K$) — "what do I contain / advertise?"
+- **Value** ($V$) — "what do I actually pass on if attended to?"
+
+For an input matrix $X \in \mathbb{R}^{n \times d_{model}}$ (with $n$ tokens):
+
+$$
+Q = X W^Q,\qquad K = X W^K,\qquad V = X W^V
+$$
+
+where $W^Q, W^K \in \mathbb{R}^{d_{model}\times d_k}$ and $W^V \in \mathbb{R}^{d_{model}\times d_v}$.
+
+A token's query is compared against **every** key via a dot product. The dot product $q_i \cdot k_j$
+is large when token $i$'s query and token $j$'s key point in similar directions — a content-based
+similarity score. Collecting all pairs gives the score matrix $QK^\top \in \mathbb{R}^{n\times n}$.
+
+```mermaid
+flowchart LR
+  X["Input X (n × d_model)"] --> Q["Q = X·Wᵠ"]
+  X --> K["K = X·Wᴷ"]
+  X --> V["V = X·Vⱽ"]
+  Q --> S["scores = QKᵀ / √dₖ"]
+  K --> S
+  S --> A["weights = softmax(scores)"]
+  A --> O["output = weights · V"]
+  V --> O
+  O --> R["new token representations (n × d_v)"]
+```
+
+## Mathematical foundations
+
+The complete operation is **scaled dot-product attention**:
+
+$$
+\mathrm{Attention}(Q,K,V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V
+$$
+
+Reading it variable by variable:
+
+- $QK^\top \in \mathbb{R}^{n\times n}$ — raw similarity scores; entry $(i,j)$ is $q_i\cdot k_j$.
+- $\sqrt{d_k}$ — the **scaling factor**. Assume the components of $q$ and $k$ are independent with
+  mean $0$ and variance $1$. Then $q\cdot k = \sum_{m=1}^{d_k} q_m k_m$ has variance
+  $$\mathrm{Var}\!\left(\sum_{m=1}^{d_k} q_m k_m\right) = \sum_{m=1}^{d_k}\mathrm{Var}(q_m k_m) = d_k.$$
+  So the scores grow with $d_k$. Dividing by $\sqrt{d_k}$ renormalizes them to unit variance; without
+  it, large $d_k$ pushes the softmax into saturated regions where gradients vanish.
+- $\mathrm{softmax}$ — applied **row-wise**, turning each token's scores into a probability
+  distribution over all tokens:
+  $$\mathrm{softmax}(z)_j = \frac{e^{z_j}}{\sum_{l} e^{z_l}}.$$
+- Multiplying the $n\times n$ weight matrix by $V \in \mathbb{R}^{n\times d_v}$ produces, for each
+  token, a **convex combination of all value vectors** — the attended output.
+
+<Callout variant="math" title="Worked numeric example (1 query, 2 keys, dₖ = 2)">
+Let $q = [1, 0]$, $k_1 = [1, 0]$, $k_2 = [0, 1]$, with values $v_1 = [10, 0]$, $v_2 = [0, 10]$.
+
+Scores: $q\cdot k_1 = 1$, $q\cdot k_2 = 0$. Scaled by $\sqrt{2}\approx 1.414$: $[0.707,\,0]$.
+
+Softmax: $e^{0.707}\approx 2.028$, $e^{0}=1$, sum $=3.028$ → weights $\approx [0.670,\,0.330]$.
+
+Output $\approx 0.670\cdot[10,0] + 0.330\cdot[0,10] = [6.70,\,3.30]$ — mostly $v_1$, as expected,
+since the query aligned with $k_1$.
+</Callout>
+
+### Multi-head attention
+
+One attention function can only express one "relationship pattern" at a time. **Multi-head
+attention** runs $h$ attention operations in parallel, each with its own projections, letting the
+model attend to different kinds of relationships (syntax, coreference, position…) simultaneously:
+
+$$
+\mathrm{MultiHead}(X) = \mathrm{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_h)\,W^O,
+\qquad \mathrm{head}_i = \mathrm{Attention}(XW_i^Q, XW_i^K, XW_i^V)
+$$
+
+Typically $d_k = d_v = d_{model}/h$, so the total compute is comparable to a single full-width head,
+and $W^O \in \mathbb{R}^{h d_v \times d_{model}}$ mixes the heads back together.
+
+## Hands-on implementation
+
+Implement scaled dot-product attention, then multi-head attention, in pure NumPy — no deep-learning
+framework. This is Milestone 1–2 of the **Stage 1 project** (Transformer attention from scratch).
+
+<CodeTutorial
+  title="Scaled dot-product + multi-head attention (NumPy)"
+  exerciseId="attn-numpy"
+  language="python"
+  setup={`python -m venv .venv && source .venv/bin/activate
+pip install numpy`}
+  starter={`import numpy as np
+
+def softmax(x, axis=-1):
+    # TODO: numerically stable softmax (subtract the max along \`axis\`)
+    raise NotImplementedError
+
+def scaled_dot_product_attention(Q, K, V):
+    # Q: (n, d_k), K: (m, d_k), V: (m, d_v)  ->  (n, d_v)
+    # TODO: scores = Q @ K.T / sqrt(d_k); weights = softmax(scores); return weights @ V
+    raise NotImplementedError
+
+def multi_head_attention(X, Wq, Wk, Wv, Wo, h):
+    # X: (n, d_model). Wq/Wk/Wv: (d_model, d_model). Wo: (d_model, d_model).
+    # Split into h heads, attend per head, concat, project with Wo.
+    raise NotImplementedError
+
+if __name__ == "__main__":
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((4, 8))   # 4 tokens, d_model = 8
+    Wq = Wk = Wv = Wo = np.eye(8)
+    print(multi_head_attention(X, Wq, Wk, Wv, Wo, h=2).round(3))`}
+  solution={`import numpy as np
+
+def softmax(x, axis=-1):
+    x = x - np.max(x, axis=axis, keepdims=True)      # stability
+    e = np.exp(x)
+    return e / np.sum(e, axis=axis, keepdims=True)
+
+def scaled_dot_product_attention(Q, K, V):
+    d_k = Q.shape[-1]
+    scores = Q @ K.T / np.sqrt(d_k)                  # (n, m)
+    weights = softmax(scores, axis=-1)               # rows sum to 1
+    return weights @ V                               # (n, d_v)
+
+def multi_head_attention(X, Wq, Wk, Wv, Wo, h):
+    n, d_model = X.shape
+    d_k = d_model // h
+    Q, K, V = X @ Wq, X @ Wk, X @ Wv                 # (n, d_model) each
+    heads = []
+    for i in range(h):
+        s = slice(i * d_k, (i + 1) * d_k)
+        heads.append(scaled_dot_product_attention(Q[:, s], K[:, s], V[:, s]))
+    concat = np.concatenate(heads, axis=-1)          # (n, d_model)
+    return concat @ Wo
+
+if __name__ == "__main__":
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((4, 8))
+    Wq = Wk = Wv = Wo = np.eye(8)
+    out = multi_head_attention(X, Wq, Wk, Wv, Wo, h=2)
+    print(out.round(3))
+    # Sanity check: attention weights for each token form a probability distribution.
+    w = softmax(X @ X.T / np.sqrt(8), axis=-1)
+    assert np.allclose(w.sum(axis=-1), 1.0)
+    print("row sums:", w.sum(axis=-1).round(3))`}
+  expectedOutput={`[[ 0.142 -0.4    0.045  0.407 -0.253  0.3    0.164 -0.229]
+ [ 0.03  -0.152 -0.251  0.17  -0.145  0.126 -0.019 -0.316]
+ [ 0.158 -0.405  0.123  0.419 -0.316  0.266  0.198 -0.123]
+ [ 0.065 -0.204 -0.084  0.243 -0.19   0.186  0.045 -0.278]]
+row sums: [1. 1. 1. 1.]`}
+>
+Work top to bottom: first a **numerically stable** softmax (subtract the row max — otherwise
+`exp` overflows), then attention, then the head-splitting loop. The exact numbers depend on the
+seed; the invariant that matters is that **each attention row sums to 1**.
+</CodeTutorial>
+
+<Callout variant="warning" title="Common bugs">
+Forgetting the `keepdims=True` in softmax (broadcasts wrongly), dividing by `d_k` instead of
+`sqrt(d_k)`, and applying softmax over the wrong axis (columns instead of rows) are the three most
+common mistakes. If your rows don't sum to 1, the axis is wrong.
+</Callout>
+
+## Real-world applications
+
+Every modern LLM — GPT, Claude, Llama, Gemini — is a stack of these attention blocks. Production
+systems lean heavily on variants of exactly this operation: **KV-caching** stores past $K$ and $V$
+so generation is $O(n)$ per new token instead of recomputing everything; **FlashAttention** reorders
+the softmax-times-$V$ computation to be memory-efficient on GPUs; **grouped-query attention** shares
+keys/values across heads to shrink the cache. Understanding the plain equation above is what lets
+you reason about all of these.
+
+## External resources
+
+<ResourceList>
+  <Resource
+    kind="paper"
+    title="Attention Is All You Need"
+    source="Vaswani et al., 2017 (arXiv)"
+    url="https://arxiv.org/abs/1706.03762"
+  >
+    The original transformer paper. Read sections 3.1–3.2 for scaled dot-product and multi-head
+    attention — the equations above come straight from here.
+  </Resource>
+  <Resource
+    kind="blog"
+    title="The Illustrated Transformer"
+    source="Jay Alammar"
+    url="https://jalammar.github.io/illustrated-transformer/"
+  >
+    The best visual walkthrough of QKV and multi-head attention. Read it right after this lesson to
+    cement the intuition.
+  </Resource>
+  <Resource
+    kind="course"
+    title="CS224N: Natural Language Processing with Deep Learning"
+    source="Stanford University"
+    url="https://web.stanford.edu/class/cs224n/"
+  >
+    University-level lectures and notes; the self-attention / transformer lecture pairs well with
+    the mathematics here.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Think about what the dot product measures.", "What happens to softmax when all scores are equal?"]} solution={"If every query–key dot product is equal, softmax assigns equal weight 1/n to every token, so each output becomes the plain average of all value vectors — attention degenerates to mean-pooling and carries no content-specific routing."}>
+If every query–key score were identical, what would the attention output reduce to, and why is
+that a degenerate case?
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Start from Var(q·k) with d_k independent unit-variance terms.", "You derived this is d_k in the deep-dive."]} solution={"Each term q_m k_m has mean 0 and variance 1, and the d_k terms are independent, so Var(q·k) = d_k. Dividing by sqrt(d_k) rescales the standard deviation back to 1, keeping softmax inputs in a well-conditioned range and preventing vanishing gradients."}>
+Show that the variance of the unscaled score $q\cdot k$ is $d_k$ under the stated assumptions, and
+explain precisely why dividing by $\sqrt{d_k}$ (not $d_k$) is the right normalization.
+</Exercise>
+
+<Exercise kind="coding" difficulty="hard" required={true} hints={["Add a boolean mask of shape (n, n).", "Set masked score positions to -inf (or a very large negative) BEFORE softmax.", "A lower-triangular mask gives causal/autoregressive attention."]} solution={"Create mask M (n×n) where disallowed positions are True. Before softmax do: scores = np.where(mask, -1e9, scores). Using -1e9 (not -inf) avoids NaNs if an entire row is masked. A lower-triangular allowed-mask (np.tril(np.ones((n,n)))) makes position i attend only to positions <= i — this is the causal masking used in decoder-only LLMs so a token can't see the future."}>
+Extend `scaled_dot_product_attention` to accept an optional boolean **mask** and implement **causal
+(autoregressive) masking** so each token can only attend to itself and earlier tokens. Describe what
+breaks if you naively add `-inf` to a fully-masked row.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m3-l2-quiz"
+  title="Self-attention mastery check"
+  questions={[
+    {
+      prompt: "In scaled dot-product attention, what does the softmax operate on?",
+      options: [
+        "The value vectors V directly",
+        "The scaled query–key scores QKᵀ/√dₖ, row-wise",
+        "The concatenated multi-head outputs",
+        "The input embeddings before projection",
+      ],
+      answer: 1,
+      explanation: "Softmax turns each token's scaled similarity scores into a probability distribution over all tokens; it is applied row-wise to QKᵀ/√dₖ.",
+    },
+    {
+      prompt: "Why divide the scores by √dₖ rather than leaving them unscaled?",
+      options: [
+        "To make the matrix multiplication cheaper",
+        "Because the dot product's variance grows like dₖ, and large values saturate softmax and kill gradients",
+        "To guarantee the outputs are non-negative",
+        "It is only needed during inference, not training",
+      ],
+      answer: 1,
+      explanation: "With unit-variance components, Var(q·k) = dₖ. Dividing by √dₖ restores unit variance so softmax stays in a region with healthy gradients.",
+    },
+    {
+      prompt: "What is the primary benefit of using multiple attention heads?",
+      options: [
+        "It reduces the model's parameter count to zero",
+        "It lets the model attend to several different relationship patterns in parallel",
+        "It removes the need for the value matrix V",
+        "It makes attention strictly causal",
+      ],
+      answer: 1,
+      explanation: "Each head has its own Q/K/V projections and can specialize (syntax, coreference, position, …); their outputs are concatenated and mixed by Wᴼ.",
+    },
+  ]}
+/>
+
+<Callout variant="tip" title="You've completed this lesson when">
+You can derive the attention equation from scratch, explain every symbol, justify the √dₖ scaling,
+and implement multi-head attention in NumPy with correctly-normalized weights. Pass the check above
+to mark it complete.
+</Callout>

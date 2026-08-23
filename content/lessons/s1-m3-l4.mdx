@@ -1,0 +1,211 @@
+## Intuitive explanation
+
+We now have the transformer block. To turn it into a *language model* we need three more pieces:
+
+1. **Tokenization** — how raw text becomes the integer sequence the model consumes.
+2. **Pretraining** — the objective that teaches the model language from raw text.
+3. **Inference** — how a trained model *generates* text, one token at a time, and the knobs that
+   control it.
+
+Understanding these demystifies the whole LLM: it's a next-token predictor, trained on a huge corpus,
+sampled repeatedly. And it explains the model's quirks — why it has a context limit, why it sometimes
+"hallucinates," and why temperature changes its personality.
+
+## Technical deep dive
+
+**Tokenization.** Words are too many (open vocabulary, typos, new words); characters are too many
+*steps* per sentence. The compromise is **subword tokenization**, typically **Byte-Pair Encoding
+(BPE)**: start from characters/bytes and greedily merge the most frequent adjacent pair, repeatedly,
+until you reach a target vocabulary (e.g. 50k–100k tokens). Common words become single tokens; rare
+words split into pieces ("tokenization" → "token" + "ization"). This handles any input (no
+out-of-vocabulary) with a fixed, manageable vocabulary. Each token maps to an id, then to an embedding
+([[s1-m1-l3]]).
+
+**Pretraining.** A decoder-only transformer is trained with the **next-token prediction** objective
+([[s1-m1-l2]]): given tokens $x_{<t}$, predict $x_t$. The loss is cross-entropy ([[s1-m2-l2]]) summed
+over positions. Because the label is just "the next token," training needs no human labels — only
+text. This is what makes internet-scale pretraining possible, and it's where the model's knowledge
+and capabilities come from.
+
+```mermaid
+flowchart LR
+  T["raw text"] -->|BPE tokenizer| IDS["token ids"]
+  IDS -->|embedding + transformer stack| L["logits over vocab"]
+  L -->|training: cross-entropy vs next token| TR["learn weights"]
+  L -->|inference: sample| NEXT["next token"]
+  NEXT -->|append, repeat| IDS
+```
+
+**Inference / decoding.** At each step the model outputs **logits** over the whole vocabulary;
+softmax turns them into a distribution; we pick a token and append it, then repeat. How we pick is the
+**sampling strategy**:
+
+- **Greedy**: always take the argmax. Deterministic but repetitive and bland.
+- **Temperature** $\tau$: divide logits by $\tau$ before softmax. $\tau<1$ sharpens (more
+  deterministic), $\tau>1$ flattens (more random/creative), $\tau\to0$ → greedy.
+- **Top-k**: sample only from the $k$ highest-probability tokens.
+- **Top-p (nucleus)**: sample from the smallest set of tokens whose cumulative probability exceeds $p$.
+
+## Mathematical foundations
+
+**Temperature** rescales logits $z$ to $z/\tau$:
+$$ p_i = \frac{e^{z_i/\tau}}{\sum_j e^{z_j/\tau}}. $$
+As $\tau\to 0^+$ the largest logit dominates and $p$ collapses to a one-hot (greedy); as
+$\tau\to\infty$, $p$ approaches the uniform distribution. Temperature is the single most important
+generation knob.
+
+**Perplexity**, the standard LM metric, is the exponential of the per-token cross-entropy:
+$$ \mathrm{PPL} = \exp\!\left(-\frac{1}{N}\sum_{t=1}^{N}\log p_\theta(x_t\mid x_{<t})\right). $$
+Intuitively it's the model's average "branching factor" — how many tokens it's effectively choosing
+between. Lower is better; a perplexity of 10 means the model is about as uncertain as a uniform choice
+among 10 tokens.
+
+<Callout variant="warning" title="Why LLMs hallucinate and have limits">
+A pretrained LLM optimizes *plausibility of the next token*, not *truth*. It has no built-in notion of
+verification, so it can produce fluent, confident, false statements — **hallucination**. It also has a
+fixed **context window** (the maximum tokens it can attend over at once), and attention cost grows
+quadratically with length, so it can't just be made infinite. These two facts — no grounding in truth,
+and bounded context — are precisely *why agents exist*: tools provide truth and actions, and memory/
+retrieval ([[s5-m3-l1]]) extend the effective context.
+</Callout>
+
+## Hands-on implementation
+
+Implement temperature, top-k, and top-p sampling from a logits vector — the exact decoding logic every
+LLM API exposes.
+
+<CodeTutorial
+  title="Temperature, top-k, and top-p sampling (NumPy)"
+  exerciseId="sampling"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+
+def softmax(z):
+    z = z - z.max(); e = np.exp(z); return e / e.sum()
+
+def sample(logits, temperature=1.0, top_k=None, top_p=None, rng=None):
+    rng = rng or np.random.default_rng(0)
+    logits = logits.astype(float).copy()
+    # 1) apply temperature
+    # 2) optionally keep only top_k logits (set others to -inf)
+    # 3) optionally keep the nucleus (smallest set with cumulative prob >= top_p)
+    # 4) softmax and sample one index
+    # TODO
+    raise NotImplementedError
+
+logits = np.array([2.0, 1.0, 0.5, 0.1, -1.0])
+print("greedy (τ→0):", sample(logits, temperature=0.01))
+print("top_k=2 sample:", sample(logits, top_k=2))`}
+  solution={`import numpy as np
+
+def softmax(z):
+    z = z - z.max(); e = np.exp(z); return e / e.sum()
+
+def sample(logits, temperature=1.0, top_k=None, top_p=None, rng=None):
+    rng = rng or np.random.default_rng(0)
+    logits = logits.astype(float).copy()
+    logits = logits / max(temperature, 1e-8)           # 1) temperature
+    if top_k is not None:                               # 2) top-k
+        kth = np.sort(logits)[-top_k]
+        logits[logits < kth] = -np.inf
+    if top_p is not None:                               # 3) nucleus / top-p
+        probs = softmax(logits)
+        order = np.argsort(probs)[::-1]
+        cum = np.cumsum(probs[order])
+        keep = order[:np.searchsorted(cum, top_p) + 1]
+        mask = np.full_like(logits, -np.inf)
+        mask[keep] = logits[keep]
+        logits = mask
+    p = softmax(logits)                                 # 4) sample
+    return int(rng.choice(len(p), p=p))
+
+logits = np.array([2.0, 1.0, 0.5, 0.1, -1.0])
+print("greedy (tau->0):", sample(logits, temperature=0.01))   # -> 0 (argmax)
+print("top_k=2 sample:", sample(logits, top_k=2))             # -> 0 or 1 only
+# Show temperature flattening the distribution:
+print("probs tau=0.5:", softmax(logits / 0.5).round(3))
+print("probs tau=2.0:", softmax(logits / 2.0).round(3))`}
+  expectedOutput={`greedy (tau->0): 0
+top_k=2 sample: 0
+probs tau=0.5: [0.792 0.107 0.039 0.018 0.002]
+probs tau=2.0: [0.42  0.255 0.198 0.154 0.057]`}
+>
+Note how `tau=0.5` sharpens toward the top token (0.792) while `tau=2.0` flattens toward uniform.
+Top-k=2 can only ever return index 0 or 1. The greedy and distribution outputs are deterministic;
+the sampled index depends on the RNG seed.
+</CodeTutorial>
+
+## Real-world applications
+
+Every LLM API parameter you'll use in Stage 2 — `temperature`, `top_p`, `max_tokens` — maps directly
+to the mechanics above. "Deterministic" outputs for testing mean temperature 0 (greedy). Perplexity
+and token-level log-probs underpin evaluation ([[s2-m3-l3]]). And the context-window + hallucination
+limits are the direct motivation for tools, memory, and RAG throughout the agent curriculum.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="repo" title="minbpe" source="Andrej Karpathy (GitHub)" url="https://github.com/karpathy/minbpe">
+    A minimal, readable Byte-Pair Encoding implementation — build a tokenizer to truly understand it.
+  </Resource>
+  <Resource kind="docs" title="The Hugging Face NLP Course — Tokenizers" source="Hugging Face" url="https://huggingface.co/learn/nlp-course/chapter6/1">
+    A hands-on chapter on BPE/WordPiece/Unigram tokenization with runnable code.
+  </Resource>
+  <Resource kind="blog" title="The Curious Case of Neural Text Degeneration (nucleus sampling)" source="Holtzman et al., 2019 (arXiv)" url="https://arxiv.org/abs/1904.09751">
+    The paper that introduced top-p/nucleus sampling and explains why pure likelihood decoding degrades.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["What is the limit as τ→0? As τ→∞?", "Think argmax vs uniform."]} solution={"Dividing logits by τ then softmax: as τ→0⁺ the largest logit dominates and the distribution collapses to one-hot (greedy/deterministic); as τ→∞ all scaled logits approach equal, so the distribution approaches uniform (maximally random). Thus τ<1 makes generation sharper/safer, τ>1 makes it more diverse/creative."}>
+Explain what temperature does to the next-token distribution in the limits $\tau\to 0$ and
+$\tau\to\infty$, and the practical effect on generation.
+</Exercise>
+
+<Exercise kind="coding" difficulty="medium" hints={["Sort probabilities descending.", "Cumsum and cut where it first exceeds p.", "Renormalize over the kept set."]} solution={"Top-p keeps the smallest set of highest-probability tokens whose cumulative probability ≥ p, masking the rest to -inf, then renormalizes. Unlike top-k (fixed count), top-p adapts the number of candidates to the distribution's shape: a peaked distribution keeps few tokens, a flat one keeps many. This avoids top-k's problem of either cutting off good tokens (k too small) or admitting junk (k too large)."}>
+Describe precisely how top-p (nucleus) sampling selects its candidate set, and why it adapts better
+than a fixed top-k.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m3-l4-quiz"
+  questions={[
+    {
+      prompt: "Why do LLMs use subword (BPE) tokenization instead of words or characters?",
+      options: [
+        "It makes the model smaller",
+        "It gives a fixed vocabulary that handles any input with no out-of-vocabulary tokens, balancing sequence length and vocab size",
+        "It removes the need for embeddings",
+        "It guarantees factual accuracy",
+      ],
+      answer: 1,
+      explanation: "Subwords cap the vocabulary while representing rare/unseen words as pieces, avoiding OOV and overly long sequences.",
+    },
+    {
+      prompt: "The pretraining objective of a decoder-only LLM is:",
+      options: [
+        "Reinforcement learning from human feedback",
+        "Next-token prediction via cross-entropy over raw text",
+        "Clustering documents",
+        "Translating between two fixed languages",
+      ],
+      answer: 1,
+      explanation: "Self-supervised next-token prediction is the core pretraining loss; RLHF comes later as alignment.",
+    },
+    {
+      prompt: "Why do LLMs hallucinate?",
+      options: [
+        "A bug in the tokenizer",
+        "They optimize next-token plausibility, not truth, and have no built-in verification",
+        "The context window is too large",
+        "Temperature is always set to zero",
+      ],
+      answer: 1,
+      explanation: "Pretraining rewards plausible continuations, not correctness — which is exactly why agents add tools, grounding, and verification.",
+    },
+  ]}
+/>

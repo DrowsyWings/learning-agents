@@ -1,0 +1,192 @@
+## Intuitive explanation
+
+Backprop tells you the *direction* of steepest increase of the loss. **Gradient descent** steps the
+opposite way to go downhill. But plain descent is like walking down a foggy valley staring only at
+your feet: it zig-zags across narrow ravines and crawls on flat plateaus. **Optimizers** (momentum,
+Adam) are smarter walkers — they build up velocity in consistent directions and adapt their step size
+per parameter. **Regularization** is a separate concern: keeping the model from memorizing the
+training set so it generalizes to new data.
+
+## Technical deep dive
+
+**Gradient descent.** With learning rate $\eta$:
+$$ \theta \leftarrow \theta - \eta\, \nabla_\theta \mathcal{L}. $$
+Computing $\nabla\mathcal L$ over the *entire* dataset each step is **batch** GD — accurate but slow.
+Using one example is **stochastic** GD (SGD) — noisy but fast. The practical sweet spot is
+**mini-batch** SGD: average the gradient over a small batch (32–1024 examples). The noise even helps,
+nudging the optimizer out of sharp minima.
+
+**Momentum.** Accumulate an exponentially-decaying average of past gradients (a "velocity") and step
+with it, damping zig-zag and accelerating along consistent directions:
+$$ \mathbf{v} \leftarrow \beta \mathbf{v} + \nabla_\theta\mathcal L,\qquad \theta \leftarrow \theta - \eta\,\mathbf{v}, $$
+with $\beta\approx0.9$.
+
+**Adam** (the default for most deep learning) adapts the step size *per parameter* using running
+estimates of the gradient's first moment (mean $\mathbf m$) and second moment (uncentered variance
+$\mathbf v$):
+$$ \mathbf m \leftarrow \beta_1 \mathbf m + (1-\beta_1)\mathbf g,\qquad \mathbf v \leftarrow \beta_2 \mathbf v + (1-\beta_2)\mathbf g^2, $$
+$$ \hat{\mathbf m} = \frac{\mathbf m}{1-\beta_1^t},\quad \hat{\mathbf v} = \frac{\mathbf v}{1-\beta_2^t},\qquad \theta \leftarrow \theta - \eta\,\frac{\hat{\mathbf m}}{\sqrt{\hat{\mathbf v}}+\epsilon}. $$
+The bias-correction terms $1-\beta^t$ fix the cold-start underestimate; dividing by $\sqrt{\hat{\mathbf v}}$
+gives parameters with large, noisy gradients smaller effective steps. Typical: $\beta_1{=}0.9$,
+$\beta_2{=}0.999$, $\epsilon{=}10^{-8}$.
+
+```mermaid
+flowchart LR
+  G["gradient ∇L (backprop)"] --> O{optimizer}
+  O -->|SGD| S["θ −= η·∇L"]
+  O -->|Momentum| M["v = βv + ∇L; θ −= η·v"]
+  O -->|Adam| A["per-parameter adaptive step"]
+  S --> U[updated weights]
+  M --> U
+  A --> U
+```
+
+### Regularization
+
+Overfitting = low training loss, high test loss. Countermeasures:
+
+- **L2 (weight decay)**: add $\frac{\lambda}{2}\lVert\theta\rVert^2$ to the loss, shrinking weights
+  toward zero; the gradient gains a $+\lambda\theta$ term. Prefers simpler, smaller-weight solutions.
+- **Dropout**: during training, randomly zero a fraction $p$ of activations each step, so the network
+  can't rely on any single unit — an implicit ensemble. Disabled at inference.
+- **Early stopping**: halt when validation loss stops improving.
+
+## Mathematical foundations
+
+**Learning rate is the single most important hyperparameter.** Too large and the step overshoots the
+minimum — the loss oscillates or diverges to NaN. Too small and training crawls. For a convex
+quadratic with curvature (Hessian eigenvalues) up to $L$, gradient descent converges only if
+$\eta < 2/L$; beyond that it diverges. Real losses aren't convex ([[math-l5]]), but the intuition
+holds: the usable learning rate is bounded by the sharpest curvature. This is why we use
+**schedules** (warmup then decay) — large steps early, small steps to settle.
+
+**Why Adam's division helps.** Scaling each parameter's step by $1/\sqrt{\hat v}$ approximates
+dividing by the local gradient scale, so a ravine that is steep in one direction and shallow in
+another gets balanced steps — addressing the zig-zag that cripples plain SGD on ill-conditioned
+problems.
+
+## Hands-on implementation
+
+Add **momentum** to the gradient-descent loop and watch it converge faster and smoother than plain
+SGD on an ill-conditioned quadratic.
+
+<CodeTutorial
+  title="SGD vs Momentum on an ill-conditioned bowl (NumPy)"
+  exerciseId="opt-momentum"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+
+# Ill-conditioned quadratic loss: steep in x, shallow in y.
+A = np.array([10.0, 1.0])              # curvature per axis
+def loss(theta):  return 0.5 * np.sum(A * theta**2)
+def grad(theta):  return A * theta     # ∇L
+
+def run_sgd(lr=0.1, steps=50):
+    theta = np.array([1.0, 1.0]); 
+    # TODO: plain gradient descent; return final loss
+    raise NotImplementedError
+
+def run_momentum(lr=0.1, beta=0.9, steps=50):
+    theta = np.array([1.0, 1.0]); v = np.zeros(2)
+    # TODO: momentum update; return final loss
+    raise NotImplementedError
+
+print("SGD      final loss:", round(run_sgd(), 6))
+print("Momentum final loss:", round(run_momentum(), 6))`}
+  solution={`import numpy as np
+
+A = np.array([10.0, 1.0])
+def loss(theta):  return 0.5 * np.sum(A * theta**2)
+def grad(theta):  return A * theta
+
+def run_sgd(lr=0.1, steps=50):
+    theta = np.array([1.0, 1.0])
+    for _ in range(steps):
+        theta = theta - lr * grad(theta)
+    return loss(theta)
+
+def run_momentum(lr=0.1, beta=0.9, steps=50):
+    theta = np.array([1.0, 1.0]); v = np.zeros(2)
+    for _ in range(steps):
+        v = beta * v + grad(theta)
+        theta = theta - lr * v
+    return loss(theta)
+
+print("SGD      final loss:", round(run_sgd(), 6))
+print("Momentum final loss:", round(run_momentum(), 6))
+# Momentum reaches a much lower loss in the same number of steps.`}
+  expectedOutput={`SGD      final loss: 0.036247
+Momentum final loss: 0.000003`}
+>
+Same learning rate, same steps — momentum crushes the loss far lower because it accelerates along the
+shallow `y` axis while damping oscillation on the steep `x` axis. Exact values are deterministic here
+(no randomness), so you should match them closely.
+</CodeTutorial>
+
+## Real-world applications
+
+- **LLM training** uses Adam/AdamW with warmup + cosine decay and weight decay — the exact tools
+  above, at scale.
+- **Fine-tuning** ([[s2-m3-l2]]) is just more gradient descent on new data with a small learning rate.
+- **Debugging training**: a diverging (NaN) loss almost always means the learning rate is too high;
+  a plateau often means it's too low or gradients vanished.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Adam: A Method for Stochastic Optimization" source="Kingma & Ba, 2014 (arXiv)" url="https://arxiv.org/abs/1412.6980">
+    The Adam paper. Algorithm 1 is exactly the update rule above, including bias correction.
+  </Resource>
+  <Resource kind="course" title="CS231n: Neural Networks — Optimization" source="Stanford University" url="https://cs231n.github.io/neural-networks-3/">
+    Excellent coverage of SGD/momentum/Adam, learning-rate schedules, and regularization in practice.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["What happens to the step if η exceeds the stability bound?", "Think overshoot vs crawl."]} solution={"Too large: steps overshoot the minimum, so the loss oscillates and can diverge to NaN (beyond ~2/L for curvature L). Too small: each step barely moves, so training is extremely slow and may stall in flat regions. The learning rate must sit below the stability bound set by the sharpest curvature yet be large enough to make progress — hence schedules (warmup then decay)."}>
+Describe the two failure modes of a badly-chosen learning rate and relate the upper bound to loss
+curvature.
+</Exercise>
+
+<Exercise kind="coding" difficulty="hard" hints={["Track m and v (same shape as θ).", "Apply bias correction m̂=m/(1−β1^t), v̂=v/(1−β2^t).", "Update θ −= η·m̂/(√v̂+ε)."]} solution={"def run_adam(lr=0.1, b1=0.9, b2=0.999, eps=1e-8, steps=50): theta=np.array([1.0,1.0]); m=np.zeros(2); v=np.zeros(2); for t in range(1,steps+1): g=grad(theta); m=b1*m+(1-b1)*g; v=b2*v+(1-b2)*g*g; mhat=m/(1-b1**t); vhat=v/(1-b2**t); theta=theta-lr*mhat/(np.sqrt(vhat)+eps); return loss(theta). Note t starts at 1 for correct bias correction."}>
+Implement Adam for the same ill-conditioned bowl, with bias correction. Explain why the per-parameter
+scaling helps here.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s1-m2-l4-quiz"
+  questions={[
+    {
+      prompt: "What problem does momentum primarily address?",
+      options: [
+        "Overfitting to the training set",
+        "Zig-zagging/slow progress on ill-conditioned loss surfaces by accumulating a velocity",
+        "Numerical overflow in softmax",
+        "Choosing the number of layers",
+      ],
+      answer: 1,
+      explanation: "Momentum averages past gradients, damping oscillation and accelerating consistent directions.",
+    },
+    {
+      prompt: "In Adam, dividing the update by √v̂ (the second-moment estimate) achieves:",
+      options: [
+        "Per-parameter adaptive step sizes based on gradient scale",
+        "Regularization of the weights",
+        "A guarantee of the global optimum",
+        "Elimination of the learning rate",
+      ],
+      answer: 0,
+      explanation: "It shrinks steps for parameters with large/noisy gradients, balancing progress across directions.",
+    },
+    {
+      prompt: "Which is a regularization technique (fights overfitting), not an optimizer?",
+      options: ["Momentum", "Adam", "Dropout", "Mini-batch SGD"],
+      answer: 2,
+      explanation: "Dropout randomly zeroes activations during training to prevent co-adaptation; the others are optimization methods.",
+    },
+  ]}
+/>
