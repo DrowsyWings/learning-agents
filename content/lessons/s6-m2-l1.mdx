@@ -1,0 +1,209 @@
+## Intuitive explanation
+
+You can hand-write a tool layer for every integration ([[s6-m1-l1]]) — but then every agent re-implements
+the same connectors, and a tool built for one agent can't be reused by another. The **Model Context
+Protocol (MCP)** is an open standard that fixes this: it's a common "port" between agents and tools/data,
+so any MCP-speaking agent can plug into any MCP server. Think **USB-C for AI tools** — one standard
+connector instead of a custom cable per device.
+
+The payoff is interoperability. A team builds an MCP server once (say, "company knowledge base" or
+"GitHub"), and *any* MCP client — your agent, a chat app, an IDE — can discover and use its tools
+without bespoke integration code. It cleanly separates the agent (the MCP *client*) from the integration
+(the MCP *server*), which is exactly the modularity that lets an ecosystem of reusable tools grow.
+
+## Technical deep dive
+
+**The client/server model.**
+
+- An **MCP server** exposes capabilities: **tools** (actions the model can call), **resources** (data
+  the model can read), and **prompts** (reusable prompt templates). It owns the integration — the actual
+  API calls, DB queries, file access.
+- An **MCP client** lives inside the agent/host application and connects to one or more servers. It
+  **discovers** what each server offers, surfaces those tools to the model, and relays calls.
+
+```mermaid
+flowchart LR
+  subgraph Host["host app / agent"]
+    LLM["LLM"] --- CL["MCP client"]
+  end
+  CL -->|discover + call| S1["MCP server: files"]
+  CL -->|discover + call| S2["MCP server: database"]
+  CL -->|discover + call| S3["MCP server: web search"]
+```
+
+**Tool discovery.** On connecting, the client asks the server "what do you offer?" and gets back tool
+definitions — names, descriptions, and input schemas ([[s6-m1-l1]]) — *at runtime*. The agent doesn't
+need these hard-coded; it learns the available tools dynamically. This is the heart of MCP's
+interoperability: capabilities are advertised, not baked in.
+
+**Transport.** MCP messages (JSON-RPC) flow over a transport — commonly stdio for a local server
+process, or HTTP/SSE for remote servers. The protocol is transport-agnostic; the client/server contract
+is the same either way.
+
+**When to adopt MCP.** Use it when you want reusable, shareable integrations, multiple clients hitting
+the same tools, or to tap the growing ecosystem of prebuilt servers. For a single agent with two bespoke
+tools, a direct tool layer ([[s6-m1-l1]]) is simpler — MCP's value is standardization and reuse, which
+pays off at the point you have more than one agent or more than a couple of integrations.
+
+<Callout variant="key" title="MCP standardizes the interface, not the agent">
+MCP doesn't change how your agent loop works ([[s3-m1-l2]]); it standardizes how the agent <em>finds and
+calls</em> tools. The win is that tools become portable units anyone can build once and everyone can
+reuse — the same reason USB-C beat a drawer full of proprietary chargers.
+</Callout>
+
+## Mathematical foundations
+
+MCP's value is combinatorial, not numeric — but the combinatorics are the point. With $m$ agents (hosts)
+and $n$ tool integrations, bespoke point-to-point wiring is potentially $m\times n$ custom connectors:
+every agent needs its own adapter for every tool. A shared protocol collapses this to $m+n$: each agent
+implements the MCP *client* once, each tool implements the MCP *server* once, and any client works with
+any server. That shift from $O(mn)$ to $O(m+n)$ integration work is the same network-effect argument
+behind every successful standard (USB, HTTP, POSIX) — the more participants speak the protocol, the more
+each new server or client is worth, because it instantly interoperates with all the others.
+
+## Hands-on implementation
+
+A minimal MCP-style client/server: the server advertises its tools (discovery), and the client lists
+them and invokes one by name. The shapes — `list_tools` then `call_tool` — mirror the real protocol's
+discover-then-invoke flow.
+
+<CodeTutorial
+  title="A minimal MCP-style client, server, and tool discovery"
+  exerciseId="mcp-mini"
+  language="python"
+  setup={`# No dependencies — a tiny stand-in for the MCP discover-then-invoke flow.`}
+  starter={`class MCPServer:
+    def __init__(self):
+        self._tools = {
+            "add":   {"schema": {"a": "number", "b": "number"}, "fn": lambda a, b: a + b},
+            "upper": {"schema": {"text": "string"},             "fn": lambda text: text.upper()},
+        }
+    def list_tools(self):      # discovery: advertise name + schema
+        return [{"name": n, "schema": t["schema"]} for n, t in self._tools.items()]
+    def call_tool(self, name, args):   # invocation
+        # TODO: if name unknown -> {"error": "unknown tool <name>"};
+        #       else run the tool fn with **args and return {"result": ...}
+        raise NotImplementedError
+
+class MCPClient:
+    def __init__(self, server):
+        self.server = server
+        # discover the server's catalog at connect time
+        self.catalog = {t["name"]: t["schema"] for t in server.list_tools()}
+    def use(self, name, args):
+        return self.server.call_tool(name, args)
+
+client = MCPClient(MCPServer())
+print("discovered:", sorted(client.catalog.keys()))
+print("add:", client.use("add", {"a": 2, "b": 3}))
+print("upper:", client.use("upper", {"text": "hello"}))
+print("bad:", client.use("teleport", {}))`}
+  solution={`class MCPServer:
+    def __init__(self):
+        self._tools = {
+            "add":   {"schema": {"a": "number", "b": "number"}, "fn": lambda a, b: a + b},
+            "upper": {"schema": {"text": "string"},             "fn": lambda text: text.upper()},
+        }
+    def list_tools(self):
+        return [{"name": n, "schema": t["schema"]} for n, t in self._tools.items()]
+    def call_tool(self, name, args):
+        if name not in self._tools:
+            return {"error": "unknown tool " + name}
+        return {"result": self._tools[name]["fn"](**args)}
+
+class MCPClient:
+    def __init__(self, server):
+        self.server = server
+        self.catalog = {t["name"]: t["schema"] for t in server.list_tools()}
+    def use(self, name, args):
+        return self.server.call_tool(name, args)
+
+client = MCPClient(MCPServer())
+print("discovered:", sorted(client.catalog.keys()))
+print("add:", client.use("add", {"a": 2, "b": 3}))
+print("upper:", client.use("upper", {"text": "hello"}))
+print("bad:", client.use("teleport", {}))`}
+  expectedOutput={`discovered: ['add', 'upper']
+add: {'result': 5}
+upper: {'result': 'HELLO'}
+bad: {'error': 'unknown tool teleport'}`}
+>
+The client discovers the server's tools at connect time (it didn't know them in advance), then invokes
+them by name — and an unknown tool returns a clean error, not a crash. Swap the in-process call for
+JSON-RPC over stdio or HTTP and this is the real MCP flow: any client that speaks the protocol can use
+any server's advertised tools without bespoke integration code.
+</CodeTutorial>
+
+## Real-world applications
+
+MCP has rapid ecosystem adoption: prebuilt servers exist for filesystems, GitHub, databases, Slack, web
+search, and more, and MCP clients are built into IDEs, desktop assistants, and agent frameworks
+([[s8-m1-l1]]). A team exposes an internal system as an MCP server once and every internal agent gets
+access. The flip side is governance — because MCP makes it easy to connect powerful tools, the
+sandboxing, permissioning, and validation disciplines of [[s6-m1-l2]] and [[s10-m3-l1]] matter *more*,
+not less: a discoverable tool is still a tool that acts on the world, and an untrusted server is a
+supply-chain risk.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Model Context Protocol — Introduction" source="modelcontextprotocol.io" url="https://modelcontextprotocol.io/introduction">
+    The official introduction to MCP: the client/server model, tools/resources/prompts, and transports.
+  </Resource>
+  <Resource kind="docs" title="MCP Specification" source="modelcontextprotocol.io" url="https://modelcontextprotocol.io/specification">
+    The formal protocol: message shapes, discovery, and the client/server contract in detail.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Who owns the integration vs. the agent?", "What happens at connect time?"]} solution={"In MCP, the server exposes capabilities — tools (callable actions), resources (readable data), and prompts (templates) — and owns the actual integration (the API calls, DB queries, file access). The client lives inside the agent/host application, connects to one or more servers, and relays the model's tool calls to them. Tool discovery is the runtime step where, on connecting, the client asks each server 'what do you offer?' and receives tool definitions (names, descriptions, input schemas) dynamically, rather than having them hard-coded. Discovery is central to interoperability because capabilities are advertised at runtime, not baked into the agent: any MCP client can connect to any MCP server and immediately learn and use its tools without bespoke, per-integration code — which is what lets one server be built once and reused by every client."}>
+Describe the roles of an MCP client and server, and explain what tool discovery is and why it is
+central to MCP's interoperability.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["m agents, n tools, point-to-point vs shared protocol.", "O(mn) vs O(m+n)."]} solution={"Without a shared standard, connecting m agents to n tool integrations requires bespoke point-to-point adapters: in the worst case every agent needs its own adapter for every tool, which is m×n = O(mn) custom connectors, and each new agent or tool multiplies the work. A shared protocol like MCP collapses this to O(m+n): each agent implements the MCP client once (m implementations) and each tool implements the MCP server once (n implementations), and because they all speak the same contract, any client works with any server. So a new server costs 1 implementation yet instantly interoperates with all m clients (and vice versa). This is the standard network-effect argument (like USB, HTTP, POSIX): the integration burden drops from quadratic to linear, and each additional participant raises the value of the whole ecosystem."}>
+Using the integration-count argument, explain why a shared protocol like MCP reduces integration work
+from $O(mn)$ to $O(m+n)$ for $m$ agents and $n$ tools.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s6-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "The Model Context Protocol (MCP) is best described as:",
+      options: [
+        "A new large language model",
+        "An open standard — a common connector — for how agents discover and call tools/data across clients and servers",
+        "A replacement for the agent loop",
+        "A vector database format",
+      ],
+      answer: 1,
+      explanation: "MCP standardizes the agent↔tool interface ('USB-C for AI tools'), separating the client (agent) from the server (integration).",
+    },
+    {
+      prompt: "Tool discovery in MCP means the client:",
+      options: [
+        "Has all tools hard-coded at build time",
+        "Asks the server at runtime what tools/resources it offers and learns their schemas dynamically",
+        "Guesses the tools from the model's weights",
+        "Can only use one fixed tool",
+      ],
+      answer: 1,
+      explanation: "Capabilities are advertised at connect time, not baked in — the basis of MCP's interoperability.",
+    },
+    {
+      prompt: "MCP is most worth adopting when you:",
+      options: [
+        "Have a single agent with two bespoke tools",
+        "Want reusable, shareable integrations usable across multiple agents/clients and the prebuilt-server ecosystem",
+        "Never use tools at all",
+        "Want to make the model deterministic",
+      ],
+      answer: 1,
+      explanation: "Its value is standardization/reuse (O(m+n) vs O(mn)); for one agent with two tools a direct tool layer is simpler.",
+    },
+  ]}
+/>

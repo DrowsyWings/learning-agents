@@ -1,0 +1,226 @@
+## Intuitive explanation
+
+Tools touch the real world, and the real world is unreliable: networks drop, APIs rate-limit, services
+time out, and some tools (running code, deleting files) are *dangerous* even when they work. An agent
+that assumes every tool call succeeds instantly and safely is a demo; a production agent treats every
+tool call as something that can **fail, hang, or do harm**, and wraps it accordingly.
+
+Three defenses, each answering a different threat. **Retries with backoff** handle *transient* failures
+(a blip that passes on a second try). **Timeouts** handle *hangs* (a call that never returns and would
+otherwise freeze the agent). **Sandboxing** handles *danger* (a tool that could damage the system or
+leak data if misused). Plus **observability** — logging every call, its latency, and its outcome — so
+you can see what the agent actually did. These aren't optional polish; they're what separates a tool
+layer you can run unattended from one that will eventually hang, loop, or do something you didn't
+intend.
+
+## Technical deep dive
+
+**Retries with exponential backoff.** Retry a failed call, but wait longer each time:
+delay $=$ base $\times 2^{\text{attempt}}$, capped at a maximum. Backoff avoids hammering a struggling
+service (which would make things worse). Add **jitter** (a small random offset) so many clients
+retrying don't synchronize into waves (the "thundering herd"). Only retry *idempotent* or
+*transient-failure* operations — never blindly retry something that already had an effect (don't send
+the email twice).
+
+**Timeouts.** Every external call gets a deadline. Without one, a hung dependency freezes the agent
+indefinitely and burns the time budget ([[s3-m3-l2]]). A timeout turns "hang forever" into a failure
+you can retry or report.
+
+**Circuit breaker.** If a service fails repeatedly, stop calling it for a while — "open the circuit" —
+and fail fast instead of retrying into a wall. After a cooldown, test it again. This protects both the
+agent (no wasted time) and the struggling service (no pile-on).
+
+**Sandboxing.** Dangerous tools — code execution, shell, file writes — run in an isolated environment
+with least privilege: restricted filesystem, no network unless needed, resource/time limits, and no
+access to secrets. The principle is *least privilege*: a tool gets exactly the capability it needs and
+nothing more.
+
+```mermaid
+flowchart TB
+  C["tool call"] --> TO{"within timeout?"}
+  TO -->|no| F["fail: timeout"]
+  TO -->|yes| OK{"succeeded?"}
+  OK -->|yes| DONE["observation + log latency/outcome"]
+  OK -->|no| R{"transient & retries left?"}
+  R -->|yes| W["wait base·2^attempt (+jitter), retry"]
+  W --> C
+  R -->|no| F2["fail: return error observation + log"]
+```
+
+<Callout variant="warning" title="Never retry a non-idempotent side effect blindly">
+Retrying a read is safe; retrying "charge the card" or "send the email" can double it. Make operations
+idempotent (e.g. an idempotency key) or only retry calls you know are safe to repeat. Backoff and
+timeouts protect the agent; idempotency protects the world.
+</Callout>
+
+## Mathematical foundations
+
+**Why backoff grows geometrically.** With base delay $b$ and attempt index $i=0,1,2,\dots$, the delay
+is $\min(b\cdot 2^{i},\,\text{cap})$. Geometric growth means the *total* wait before giving up after
+$k$ retries is $b(2^{k}-1)$ (uncapped) — you probe quickly at first, then back off hard, spending few
+retries on a truly-down service. **Why retries help.** If a transient failure occurs independently with
+probability $q$ per attempt, the chance *all* of $k+1$ attempts fail is $q^{\,k+1}$, so the effective
+success probability is $1-q^{\,k+1}$ — e.g. $q=0.2,\,k=2$ gives $1-0.2^3 = 0.992$, turning an 80%-per
+-call service into a 99.2%-effective one ([[s4-m3-l2]] used this same ladder for long-horizon steps).
+The catch: this only holds for *independent transient* failures; a hard outage fails every attempt
+($q\approx1$), which is exactly what the circuit breaker is for.
+
+## Hands-on implementation
+
+Exponential backoff in action: the delay schedule (capped) plus a retry wrapper around a flaky call
+that fails twice then succeeds, reporting which attempt won and the total wait accrued.
+
+<CodeTutorial
+  title="Retry with capped exponential backoff"
+  exerciseId="retry-backoff"
+  language="python"
+  setup={`# No dependencies — we COMPUTE delays (no real sleeping) for a deterministic demo.`}
+  starter={`def backoff_delays(attempts, base=1.0, cap=10.0):
+    # TODO: return [min(cap, base * 2**i) for i in range(attempts)]
+    raise NotImplementedError
+
+class Flaky:
+    """Fails the first fail_times calls, then succeeds."""
+    def __init__(self, fail_times):
+        self.fail_times = fail_times
+        self.calls = 0
+    def __call__(self):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise TimeoutError("temporary")
+        return "ok"
+
+def call_with_retry(fn, max_retries=4, base=1.0, cap=10.0):
+    total_wait = 0.0
+    for attempt in range(max_retries + 1):
+        try:
+            return fn(), attempt, total_wait
+        except Exception:
+            if attempt == max_retries:
+                return "gave up", attempt, total_wait
+            # TODO: compute this attempt's delay (capped) and add it to total_wait
+            raise NotImplementedError
+    return "gave up", max_retries, total_wait
+
+print("delay schedule:", backoff_delays(6))
+result, attempt, waited = call_with_retry(Flaky(fail_times=2))
+print("result:", result)
+print("succeeded on attempt index:", attempt)
+print("total wait:", waited)`}
+  solution={`def backoff_delays(attempts, base=1.0, cap=10.0):
+    return [min(cap, base * (2 ** i)) for i in range(attempts)]
+
+class Flaky:
+    def __init__(self, fail_times):
+        self.fail_times = fail_times
+        self.calls = 0
+    def __call__(self):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise TimeoutError("temporary")
+        return "ok"
+
+def call_with_retry(fn, max_retries=4, base=1.0, cap=10.0):
+    total_wait = 0.0
+    for attempt in range(max_retries + 1):
+        try:
+            return fn(), attempt, total_wait
+        except Exception:
+            if attempt == max_retries:
+                return "gave up", attempt, total_wait
+            delay = min(cap, base * (2 ** attempt))
+            total_wait += delay
+    return "gave up", max_retries, total_wait
+
+print("delay schedule:", backoff_delays(6))
+result, attempt, waited = call_with_retry(Flaky(fail_times=2))
+print("result:", result)
+print("succeeded on attempt index:", attempt)
+print("total wait:", waited)`}
+  expectedOutput={`delay schedule: [1.0, 2.0, 4.0, 8.0, 10.0, 10.0]
+result: ok
+succeeded on attempt index: 2
+total wait: 3.0`}
+>
+The delays double (1, 2, 4, 8) then flatten at the cap of 10 — fast first probes, then backing off. The
+flaky call fails attempts 0 and 1 (waiting 1 + 2 = 3 units) and succeeds on attempt 2. In production
+you'd add jitter to the delay and `sleep` for it; the schedule and the give-up logic are the parts that
+matter. A timeout around `fn()` and a circuit breaker around the whole wrapper complete the resilient
+tool layer.
+</CodeTutorial>
+
+## Real-world applications
+
+Cloud SDKs and HTTP clients ship retry-with-backoff and timeouts by default because transient failures
+are the norm at scale; circuit breakers are standard in microservice stacks. For agents, code-execution
+and shell tools run in sandboxes (containers, restricted interpreters, VM isolation) — the same reason
+you never run untrusted code on the main server ([[s10-m3-l1]] goes deeper on agent security).
+Observability — structured logs of every tool call's inputs, latency, and outcome — is what makes agent
+behavior debuggable in production ([[s10-m1-l1]]), and the "why did the run end?" breakdown from
+[[s3-m3-l2]] is built from exactly these logs.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Timeouts, retries, and backoff with jitter" source="Amazon (AWS Builders' Library)" url="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/">
+    The definitive practitioner's guide to retries, exponential backoff, jitter, and the thundering-herd
+    problem.
+  </Resource>
+  <Resource kind="blog" title="CircuitBreaker" source="Martin Fowler" url="https://martinfowler.com/bliki/CircuitBreaker.html">
+    The circuit-breaker pattern explained: fail fast when a dependency is down, then probe to recover.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="medium" required={true} hints={["All k+1 attempts fail with prob q^(k+1).", "When does this assumption break?"]} solution={"If a transient failure occurs independently with probability q per attempt, then all of the k+1 attempts fail with probability q^(k+1), so the effective success probability with retries is 1 − q^(k+1). For q=0.2 and k=2 retries that's 1 − 0.2^3 = 1 − 0.008 = 0.992, turning an 80%-reliable call into 99.2% effective. This reasoning REQUIRES the failures to be independent and transient — a random blip that is likely to pass on a fresh attempt. It breaks for a hard outage or a persistent error (service down, bad credentials, a bug): then every attempt fails with q ≈ 1, so q^(k+1) ≈ 1 and retries don't help at all — they just waste time and hammer a struggling service. That is exactly the case a circuit breaker handles: after repeated failures it stops retrying and fails fast until a cooldown probe succeeds."}>
+If each attempt fails transiently and independently with probability $q=0.2$, compute the effective
+success probability with 2 retries, and state the assumption under which this calculation holds (and
+when it breaks).
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Which handles hangs vs danger vs blips?", "What must never be retried blindly?"]} solution={"Each defense addresses a different threat. Retries with exponential backoff handle transient failures (a blip likely to pass on another try); backoff spaces attempts out (delay = base·2^attempt, capped) to avoid hammering a struggling service, and jitter prevents synchronized retry waves (thundering herd). Timeouts handle hangs: a deadline on every external call turns 'never returns' into a failure you can retry or report, so one stuck dependency can't freeze the agent or burn its time budget. Sandboxing handles danger: tools that run code, shell, or file writes execute in an isolated, least-privilege environment (restricted filesystem/network, resource and time limits, no secrets) so misuse can't damage the system or leak data. The operation you must never retry blindly is a non-idempotent side effect — e.g. 'charge the card' or 'send the email' — because repeating it duplicates the effect; make such operations idempotent (idempotency key) or only retry calls known safe to repeat."}>
+Match each of retries-with-backoff, timeouts, and sandboxing to the failure/threat it addresses, and
+name the kind of operation you must never retry blindly.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s6-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "Exponential backoff with jitter is used so that retries:",
+      options: [
+        "Happen as fast as possible with no delay",
+        "Space out geometrically (and desynchronize) to avoid hammering a struggling service",
+        "Never give up",
+        "Always succeed",
+      ],
+      answer: 1,
+      explanation: "delay = base·2^attempt (capped) backs off hard; jitter breaks up synchronized retry waves (thundering herd).",
+    },
+    {
+      prompt: "A timeout on every tool call primarily prevents:",
+      options: [
+        "Wrong tool selection",
+        "A hung dependency freezing the agent indefinitely and burning its time budget",
+        "Schema validation errors",
+        "The model from using tools",
+      ],
+      answer: 1,
+      explanation: "A deadline converts 'hang forever' into a failure the agent can retry or report.",
+    },
+    {
+      prompt: "Which operation should NOT be retried blindly?",
+      options: [
+        "A read-only database query",
+        "A non-idempotent side effect like 'charge the card' or 'send the email'",
+        "Fetching a cached file",
+        "Listing available tools",
+      ],
+      answer: 1,
+      explanation: "Repeating a non-idempotent effect duplicates it; make it idempotent or only retry safe-to-repeat calls.",
+    },
+  ]}
+/>

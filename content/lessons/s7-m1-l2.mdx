@@ -1,0 +1,230 @@
+## Intuitive explanation
+
+The most common and reliable multi-agent topology is the **supervisor** (also called orchestrator /
+lead-agent) pattern: one agent is the manager, the others are workers. The supervisor decomposes the
+goal ([[s4-m3-l1]]), routes each subtask to the right worker, collects results, and decides what's next
+— including what to do when a worker fails. The workers are focused specialists that don't need to know
+about each other; they just do their piece and report back. It's a team with a clear manager, and it
+beats a free-for-all of peers precisely because someone owns the plan and the integration.
+
+**Hierarchical** systems extend this: a worker can itself be a supervisor of its own sub-team, giving
+layered control for large tasks. The strength is clean separation — each layer sees only its own scope,
+which keeps contexts small and roles sharp. The thing the pattern forces you to design well is
+**failure handling**: because the supervisor is the single point of coordination, it's also where a
+worker's failure must be caught and recovered, or the whole task stalls.
+
+## Technical deep dive
+
+**The supervisor loop:**
+
+1. **Decompose** the goal into subtasks ([[s4-m3-l1]]).
+2. **Route** each subtask to the worker whose role fits ([[s7-m1-l1]]).
+3. **Collect** worker results into shared state.
+4. **Decide**: done? re-route? replan? handle a failure?
+
+```mermaid
+flowchart TB
+  G["goal"] --> SUP["supervisor: decompose + route"]
+  SUP --> W1["worker: research"]
+  SUP --> W2["worker: code"]
+  SUP --> W3["worker: write"]
+  W1 --> SUP
+  W2 -->|failure| SUP
+  W3 --> SUP
+  SUP -->|reassign / replan on failure| SUP
+  SUP --> OUT["assemble result"]
+```
+
+**Context isolation is the main structural win.** Each worker gets only its subtask's context, so no
+single context must hold the whole problem — directly easing the window pressure of [[s2-m3-l1]] and the
+$N^2/k$ scaling of [[s3-m3-l1]]. Workers can also run in parallel on independent subtasks.
+
+**Failure handling — the supervisor's core job.** When a worker errors or returns something unusable,
+the supervisor has a recovery ladder ([[s4-m3-l2]]): **retry** the worker, **reassign** to a different
+worker, **fix-and-retry** (adjust the subtask), or **replan** the decomposition. If none works,
+**escalate/abort** gracefully with partial results. Crucially, a worker's failure must be *contained* —
+caught by the supervisor — not allowed to propagate as garbage into downstream workers ([[s7-m2-l2]]).
+
+**Costs.** The supervisor is a bottleneck (all coordination flows through it) and a single point of
+failure (if it loses the plot, the whole system does). Keep the supervisor's own context lean — it
+should track the plan and results, not re-ingest every worker's raw output.
+
+<Callout variant="warning" title="Contain failures at the supervisor">
+A worker that fails must report to the supervisor, which recovers — it must never silently hand broken
+output to the next worker. Uncontained, one worker's error becomes every downstream worker's wrong
+input, and the failure cascades ([[s7-m2-l2]]).
+</Callout>
+
+## Mathematical foundations
+
+**Why containment matters — error propagation.** In a pipeline of $k$ workers where each passes output
+to the next, a failure at worker $i$ corrupts the input to workers $i{+}1,\dots,k$, so a single fault
+can spoil $k-i+1$ downstream results — one error, many wrong outputs. If each worker succeeds
+independently with probability $p$ and errors propagate unchecked, end-to-end success is $p^{\,k}$
+(every stage must be clean), the familiar compounding decay ([[s3-m3-l2]]). **Containment changes the
+exponent's effective base.** If the supervisor catches and recovers a failed worker with up to $r$
+retries (success $1-(1-p)^{r+1}$ per stage), the effective per-stage rate rises and end-to-end success
+becomes $\big(1-(1-p)^{r+1}\big)^{k}$ — e.g. $p=0.9,\,k=5$ goes from $0.9^5\approx 0.59$ to, with
+$r=1$, $0.99^5\approx 0.95$. The supervisor's recovery is mathematically what keeps a $k$-worker
+pipeline from decaying geometrically.
+
+## Hands-on implementation
+
+A supervisor that routes subtasks to workers and, when a worker fails, intervenes (fixes the input) and
+reassigns — containing the failure instead of letting the broken output flow downstream.
+
+<CodeTutorial
+  title="A supervisor with worker-failure recovery"
+  exerciseId="supervisor"
+  language="python"
+  setup={`# No dependencies — a supervisor routes to workers and recovers from one failure.`}
+  starter={`def worker_research(q):
+    return "found: " + q
+def worker_code(q):
+    if "buggy" in q:
+        raise RuntimeError("worker crashed")
+    return "wrote: " + q
+
+WORKERS = {"research": worker_research, "code": worker_code}
+
+def supervisor(subtasks, max_reassign=1):
+    results, log = [], []
+    for kind, payload in subtasks:
+        attempts = 0
+        while True:
+            try:
+                results.append(WORKERS[kind](payload))
+                log.append(kind + ": ok")
+                break
+            except Exception as e:
+                attempts += 1
+                log.append(kind + ": failed (" + str(e) + ")")
+                # TODO: if attempts > max_reassign -> record "[kind unrecoverable]" and stop;
+                #       else the supervisor intervenes: fix the payload
+                #       (replace 'buggy' with 'fixed') and loop to retry.
+                raise NotImplementedError
+    return results, log
+
+subtasks = [("research", "agents"), ("code", "buggy module")]
+results, log = supervisor(subtasks)
+for line in log:
+    print(line)
+print("results:", results)`}
+  solution={`def worker_research(q):
+    return "found: " + q
+def worker_code(q):
+    if "buggy" in q:
+        raise RuntimeError("worker crashed")
+    return "wrote: " + q
+
+WORKERS = {"research": worker_research, "code": worker_code}
+
+def supervisor(subtasks, max_reassign=1):
+    results, log = [], []
+    for kind, payload in subtasks:
+        attempts = 0
+        while True:
+            try:
+                results.append(WORKERS[kind](payload))
+                log.append(kind + ": ok")
+                break
+            except Exception as e:
+                attempts += 1
+                log.append(kind + ": failed (" + str(e) + ")")
+                if attempts > max_reassign:
+                    results.append("[" + kind + " unrecoverable]")
+                    break
+                payload = payload.replace("buggy", "fixed")
+    return results, log
+
+subtasks = [("research", "agents"), ("code", "buggy module")]
+results, log = supervisor(subtasks)
+for line in log:
+    print(line)
+print("results:", results)`}
+  expectedOutput={`research: ok
+code: failed (worker crashed)
+code: ok
+results: ['found: agents', 'wrote: fixed module']`}
+>
+The research worker succeeds immediately; the code worker fails on "buggy module", the supervisor catches
+it, fixes the input, and reassigns — the retry succeeds. The broken output never reaches downstream
+work, so the failure is contained. Swap the fix heuristic for a real replan/reassign decision and this
+is the heart of a production supervisor/worker system.
+</CodeTutorial>
+
+## Real-world applications
+
+The supervisor/orchestrator pattern is the default for serious multi-agent products: a lead agent that
+plans and dispatches specialist subagents (Anthropic's research system), orchestrator graphs in
+LangGraph, and role-based crews with a manager in CrewAI. Hierarchical layering appears when tasks are
+large enough that a worker needs its own sub-team (e.g. a "build the feature" worker that supervises
+code/test/review sub-agents). The failure-containment discipline here is what makes these systems
+survivable in production and is the direct setup for multi-agent evaluation and cascade control
+([[s7-m2-l2]]).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="How we built our multi-agent research system" source="Anthropic" url="https://www.anthropic.com/engineering/built-multi-agent-research-system">
+    The lead-agent/subagent (supervisor/worker) architecture in production, including how failures are
+    handled.
+  </Resource>
+  <Resource kind="docs" title="LangGraph: multi-agent & supervisor patterns" source="LangChain" url="https://langchain-ai.github.io/langgraph/">
+    Framework support for supervisor and hierarchical topologies with explicit state and control flow.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="hard" required={true} hints={["Unchecked: p^k.", "With r retries per stage: (1−(1−p)^(r+1))^k."]} solution={"In a k-stage worker pipeline where each worker's output feeds the next, a failure at stage i corrupts the inputs to all downstream stages i+1..k, so one uncontained error can spoil k−i+1 results. If each stage succeeds independently with probability p and errors propagate unchecked, end-to-end success requires every stage clean: p^k, which decays geometrically (e.g. p=0.9, k=5 → 0.9^5 ≈ 0.59). Containment via the supervisor changes the effective per-stage success: if the supervisor catches a failed stage and retries up to r times, each stage succeeds with 1−(1−p)^(r+1), so end-to-end success becomes (1−(1−p)^(r+1))^k. For p=0.9, r=1: per-stage 1−0.1^2 = 0.99, and 0.99^5 ≈ 0.95 versus 0.59 unchecked. So supervisor recovery raises the base of the exponent from p to ~1−(1−p)^(r+1), which is what prevents a long worker pipeline from decaying geometrically — and it also stops a single fault from cascading into many wrong downstream outputs."}>
+For a $k$-worker pipeline with per-worker success $p$, give end-to-end success when errors propagate
+unchecked versus when the supervisor retries each failed worker up to $r$ times, and interpret the
+difference.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["It's where all coordination flows.", "What keeps its context lean?"]} solution={"The supervisor is a bottleneck because all coordination flows through it — every decomposition, routing decision, result collection, and failure recovery — so it can limit throughput and is a single point of failure: if the supervisor loses track of the plan or crashes, the whole system fails, since the workers depend on it to route and assemble. Two mitigations: (1) Keep the supervisor's context lean — it should track the plan and concise result summaries, not re-ingest every worker's full raw output (push detailed work to the shared blackboard and pass references/summaries), which keeps its window small and its decisions sharp. (2) Parallelize workers on independent subtasks and/or use hierarchy (a worker supervises its own sub-team) so coordination is distributed across layers rather than funneled through one super-supervisor, reducing the load and blast radius of any single coordinator. Robust failure handling and checkpointing of the supervisor's plan state also limit the single-point-of-failure risk."}>
+Explain why the supervisor is both a bottleneck and a single point of failure, and give two ways to
+mitigate this.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s7-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "In the supervisor/worker pattern, the supervisor's core responsibilities are:",
+      options: [
+        "Only to answer the user directly",
+        "Decompose the goal, route subtasks to workers, collect results, and handle worker failures",
+        "To run every subtask itself",
+        "To pick the model temperature",
+      ],
+      answer: 1,
+      explanation: "One manager owns the plan, routing, assembly, and recovery; workers are focused specialists.",
+    },
+    {
+      prompt: "The main structural benefit of supervisor/hierarchical topologies is:",
+      options: [
+        "Larger models for every worker",
+        "Context isolation — each worker/layer sees only its own scope, easing window pressure and enabling parallelism",
+        "Removing the need for any planning",
+        "Guaranteeing zero coordination cost",
+      ],
+      answer: 1,
+      explanation: "Scoped contexts keep each piece small (the N²/k win) and let independent subtasks run in parallel.",
+    },
+    {
+      prompt: "When a worker fails, the supervisor must above all:",
+      options: [
+        "Pass the broken output to the next worker",
+        "Contain the failure (retry/reassign/replan/escalate) so it doesn't cascade downstream",
+        "Immediately abort the entire system",
+        "Ignore it and continue",
+      ],
+      answer: 1,
+      explanation: "Uncontained, one worker's error becomes every downstream worker's wrong input — the cascade of s7-m2-l2.",
+    },
+  ]}
+/>

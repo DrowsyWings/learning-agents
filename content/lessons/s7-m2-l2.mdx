@@ -1,0 +1,204 @@
+## Intuitive explanation
+
+A single agent is already hard to evaluate ([[s3-m3-l2]]); a multi-agent system is harder, because the
+behavior is **emergent** — it arises from interactions no single agent fully controls. When the final
+answer is wrong, *which agent caused it*? When cost explodes, *which hand-off looped*? Multi-agent
+evaluation is about making this traceable: attributing outcomes to the responsible agent/step, and
+containing failures so one agent's mistake doesn't sink the whole system.
+
+The central danger is the **cascading failure**: worker A produces subtly wrong output, worker B takes
+it as input and builds on the error, worker C compounds it further — one root fault, amplified down the
+chain into a confidently wrong result ([[s7-m1-l2]]). Evaluation here isn't just "did it work?"; it's
+"where did it break, how far did the damage spread, and what would have contained it?" You can't improve
+a multi-agent system you can't trace.
+
+## Technical deep dive
+
+**Metrics — beyond the final answer.** Measure at two levels:
+
+- **System-level** — task success, total cost/tokens, latency, number of agent turns.
+- **Per-agent** — each agent's step success rate, its contribution to the outcome, and its cost share.
+  This is what lets you find the weak link.
+
+**Tracing cross-agent failures.** Log the full interaction trace (every message, hand-off, and result)
+so you can replay it. Then attribute: the **root cause** is usually the *first* agent to produce faulty
+output, even though the *symptom* appears at the last agent. Walking the trace from the end back to the
+first fault is the core debugging move.
+
+```mermaid
+flowchart LR
+  P["planner ✓"] --> R["researcher ✓"]
+  R --> C["coder ✗ (root cause: wrong output)"]
+  C --> V["reviewer ✓ (but fed garbage)"]
+  V --> OUT["final: WRONG (symptom here)"]
+```
+
+**Containing cascades:**
+
+- **Validate at boundaries** — each agent checks its *input* (and its output) against expectations
+  before using/passing it ([[s3-m2-l3]], [[s6-m1-l1]]); a bad hand-off is caught at the seam, not
+  amplified.
+- **Circuit-break loops** — detect two agents volleying unproductively or a reassignment loop and stop
+  it ([[s3-m3-l2]], [[s6-m1-l2]]).
+- **Isolate blast radius** — a worker's failure is contained by its supervisor ([[s7-m1-l2]]), not
+  allowed to propagate as input to peers.
+- **Verification agents** — a dedicated checker gates critical outputs before they flow onward.
+
+<Callout variant="key" title="Symptom ≠ root cause">
+In a cascade, the agent that produces the visibly-wrong final output is usually <em>not</em> the one at
+fault — it faithfully processed bad input. Trace back to the <em>first</em> faulty step. Blaming the
+last agent (or 'the model') is the classic multi-agent debugging error.
+</Callout>
+
+## Mathematical foundations
+
+**Cascade amplification.** In a chain of $k$ agents where each feeds the next, a root fault at position
+$i$ (1-indexed from the start) corrupts every downstream agent, spoiling $k-i+1$ outputs from a single
+error — the earlier the fault, the larger the blast radius (worst case $i=1$ spoils all $k$).
+**Boundary validation changes the math.** Without checks, end-to-end correctness needs every stage clean:
+$p^{\,k}$ (geometric decay, [[s3-m3-l2]]). With a boundary validator that catches a bad hand-off with
+probability $c$ (containment rate), a fault is *stopped* rather than propagated, so the effective
+survival per stage rises and the system degrades gracefully instead of cascading: expected spoiled
+outputs drop from $k-i+1$ toward $\approx 1$ (just the faulting step) when $c\to 1$. The practical
+takeaway is quantitative — the leverage is in **early** detection: catching a fault at stage $i$ saves
+$k-i$ downstream outputs, so a validator on an early hand-off is worth far more than one at the end.
+
+## Hands-on implementation
+
+A trace analyzer that attributes a multi-agent failure to the *first* failing agent (the root cause, not
+the symptom) and reports each agent's step success rate — the two measurements every multi-agent
+post-mortem starts from.
+
+<CodeTutorial
+  title="Root-cause attribution and per-agent metrics"
+  exerciseId="ma-eval"
+  language="python"
+  setup={`# No dependencies — analyze a recorded multi-agent interaction trace.`}
+  starter={`trace = [
+    ("planner",    "ok"),
+    ("researcher", "ok"),
+    ("coder",      "fail"),   # root cause: faulty output originates here
+    ("reviewer",   "ok"),     # processed the garbage faithfully -> final still wrong
+]
+
+def analyze(trace):
+    # TODO:
+    #   - tally each agent's ok/fail counts
+    #   - root_cause = the FIRST agent in the trace with status "fail"
+    #   - per-agent success rate = ok / (ok + fail)
+    # return (root_cause, rates_dict)
+    raise NotImplementedError
+
+root, rates = analyze(trace)
+print("root cause (first failing agent):", root)
+for a in ["planner", "researcher", "coder", "reviewer"]:
+    print(a, "success rate:", rates[a])`}
+  solution={`trace = [
+    ("planner",    "ok"),
+    ("researcher", "ok"),
+    ("coder",      "fail"),
+    ("reviewer",   "ok"),
+]
+
+def analyze(trace):
+    per_agent = {}
+    root_cause = None
+    for agent, status in trace:
+        s = per_agent.setdefault(agent, {"ok": 0, "fail": 0})
+        s[status] += 1
+        if status == "fail" and root_cause is None:
+            root_cause = agent
+    rates = {a: c["ok"] / (c["ok"] + c["fail"]) for a, c in per_agent.items()}
+    return root_cause, rates
+
+root, rates = analyze(trace)
+print("root cause (first failing agent):", root)
+for a in ["planner", "researcher", "coder", "reviewer"]:
+    print(a, "success rate:", rates[a])`}
+  expectedOutput={`root cause (first failing agent): coder
+planner success rate: 1.0
+researcher success rate: 1.0
+coder success rate: 0.0
+reviewer success rate: 1.0`}
+>
+The analyzer names <em>coder</em> as the root cause — the first faulty step — even though the wrong
+<em>final</em> answer surfaced after the reviewer, which has a perfect success rate because it faithfully
+processed garbage input. The per-agent rates immediately localize the weak link. This trace-back-to-the
+-first-fault logic is the core of every multi-agent post-mortem; add boundary validation at the
+coder→reviewer seam and the cascade would have been caught.
+</CodeTutorial>
+
+## Real-world applications
+
+Observability platforms for agents ([[s10-m1-l1]]) record full multi-agent traces precisely so failures
+can be attributed and replayed. Teams track per-agent success and cost to find which specialist to fix
+or replace, and add boundary validators / verification agents on critical hand-offs after discovering
+cascades in production. The "trace to the first fault, not the last symptom" discipline is the single
+most useful multi-agent debugging habit, and the evaluation harness built in Stage 9 ([[s9-m1-l1]])
+extends these per-agent and system metrics into a repeatable regression gate.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="How we built our multi-agent research system" source="Anthropic" url="https://www.anthropic.com/engineering/built-multi-agent-research-system">
+    Includes hard lessons on evaluating multi-agent behavior, tracing failures, and containing their
+    blast radius in production.
+  </Resource>
+  <Resource kind="paper" title="MetaGPT: Meta Programming for a Multi-Agent Collaborative Framework" source="Hong et al., 2023 (arXiv)" url="https://arxiv.org/abs/2308.00352">
+    Structured roles and standardized hand-offs (an assembly-line topology) designed partly to reduce
+    error propagation between agents.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="debugging" difficulty="hard" required={true} hints={["Symptom at the last agent vs. first fault.", "Why does the final agent look 'successful'?"]} solution={"A cascading failure is when a root fault at one agent propagates downstream: that agent produces subtly wrong output, the next agent takes it as input and builds on the error, and later agents compound it, so one root fault is amplified into a confidently wrong final result. To find the root cause you don't blame the agent whose output is visibly wrong (the symptom, usually the last agent) — you log the full interaction trace and walk it back to the FIRST agent that produced faulty output. In the lesson's trace the root cause is the coder (first 'fail'), even though the wrong final answer appears after the reviewer. The downstream reviewer can show a perfect success rate because it faithfully did its own job on the input it was given — it processed garbage correctly — so its high per-agent metric is misleading about culpability. That's why 'symptom ≠ root cause' and tracing back to the first fault is the core multi-agent debugging move; blaming the last agent (or 'the model') is the classic error."}>
+Define a cascading failure, explain how you find its root cause from a trace, and explain why the last
+(symptom) agent can show a perfect success rate yet the final output is wrong.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Fault at stage i spoils k−i+1 outputs.", "Early detection saves k−i downstream."]} solution={"In a chain of k agents each feeding the next, a root fault at position i (1-indexed from the start) corrupts every downstream agent, spoiling k−i+1 outputs — so the earlier the fault, the larger the blast radius (worst case i=1 spoils all k). Without boundary checks, end-to-end correctness needs every stage clean, giving geometric decay p^k. A boundary validator that catches a bad hand-off stops propagation: catching the fault at stage i saves the k−i downstream outputs that would otherwise be spoiled, and as the containment rate c→1 the expected number of spoiled outputs drops from k−i+1 toward ~1 (just the faulting step). Therefore validators on EARLY hand-offs are worth far more than ones at the end: an early catch saves many downstream outputs (k−i large), while a validator at the last seam saves almost nothing. This quantifies why you invest containment at early, high-fan-out boundaries."}>
+A fault at stage $i$ of a $k$-agent chain spoils how many outputs, and why does a validator on an
+early hand-off contain more damage than one at the end?
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s7-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "In a cascading multi-agent failure, the root cause is usually:",
+      options: [
+        "The last agent, whose output is visibly wrong",
+        "The first agent to produce faulty output; downstream agents faithfully processed bad input",
+        "Always the supervisor",
+        "The largest model",
+      ],
+      answer: 1,
+      explanation: "Trace back to the first fault; the symptom appears at the end, but the last agent just amplified bad input.",
+    },
+    {
+      prompt: "Boundary validation (each agent checking its input/output at hand-offs) primarily:",
+      options: [
+        "Makes agents deterministic",
+        "Catches a bad hand-off at the seam so a fault is contained instead of amplified down the chain",
+        "Removes the need for a supervisor",
+        "Increases the number of agents",
+      ],
+      answer: 1,
+      explanation: "Catching a fault early saves all k−i downstream outputs it would otherwise spoil — early checks are worth most.",
+    },
+    {
+      prompt: "A downstream agent can show a perfect per-agent success rate in a failed run because it:",
+      options: [
+        "Used a bigger model",
+        "Faithfully did its own job on the (already-corrupted) input it was handed",
+        "Never actually ran",
+        "Skipped validation",
+      ],
+      answer: 1,
+      explanation: "Per-agent success doesn't equal culpability — a clean agent can still propagate a predecessor's error.",
+    },
+  ]}
+/>

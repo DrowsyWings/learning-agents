@@ -1,0 +1,197 @@
+## Intuitive explanation
+
+Supervisor/worker ([[s7-m1-l2]]) divides work, but sometimes you want agents to *disagree productively*.
+**Multi-agent debate** has several agents independently propose answers, then critique each other and
+revise toward consensus. The bet is the same as reflection ([[s3-m2-l2]]) but across agents: independent
+perspectives catch each other's mistakes, and a wrong answer that one agent is confident about gets
+challenged by others. For problems with a checkable or majority-decidable answer, debate reliably beats a
+single agent.
+
+**Negotiation and conflict resolution** handle the flip side: when agents reach different conclusions,
+how do you settle it? Majority vote, a judge agent, confidence-weighting, or a round of debate.
+**Dynamic orchestration** is the meta-skill: instead of a fixed topology, decide *at runtime* how many
+agents, which roles, and which collaboration pattern a given task needs — spin up a debate for a hard
+judgment call, a single agent for a simple lookup. The art is matching the collaboration structure to
+the problem rather than always using the same one.
+
+## Technical deep dive
+
+**Debate protocols:**
+
+- **Independent-then-aggregate** — agents answer independently, then a mechanism combines (majority
+  vote, judge). Cheapest; exploits independence of errors.
+- **Multi-round debate** — agents see each other's answers and reasoning, then revise over several
+  rounds, often converging. More expensive, better on hard reasoning.
+- **Role-play / adversarial** — assign opposing roles (proposer vs. critic, prosecution vs. defense) to
+  force the weaknesses of an answer into the open.
+
+**Conflict resolution** when answers differ:
+
+- **Majority vote** — most common answer wins; simple and robust when errors are independent.
+- **Judge / arbiter agent** — a dedicated agent weighs the arguments and decides ([[s9-m1-l1]]
+  LLM-as-judge).
+- **Confidence weighting** — weight votes by each agent's stated or calibrated confidence.
+
+```mermaid
+flowchart TB
+  Q["question"] --> A1["agent 1"]
+  Q --> A2["agent 2"]
+  Q --> A3["agent 3"]
+  A1 --> AGG["aggregate: majority / judge / confidence"]
+  A2 --> AGG
+  A3 --> AGG
+  AGG --> R{"consensus?"}
+  R -->|no| DEB["another debate round (see others' reasoning)"]
+  DEB --> A1
+  R -->|yes| OUT["final answer"]
+```
+
+**Dynamic orchestration.** A controller inspects the task and chooses the collaboration pattern:
+difficulty, stakes, and whether a checkable answer exists all inform whether to use one agent, a debate,
+or a supervisor team. This is routing ([[s2-m3-l3]]) applied to *topology* — and it's where cost control
+lives, because debate multiplies calls.
+
+<Callout variant="warning" title="Debate only helps when errors are independent">
+Majority vote beats a single agent only if the agents fail <em>independently</em>. Identical models with
+identical prompts make correlated errors — they'll confidently agree on the same wrong answer. Get
+independence from different prompts, roles, models, or tools; otherwise debate just multiplies cost for
+a consensus that's no more reliable than one agent.
+</Callout>
+
+## Mathematical foundations
+
+**Why majority vote works (Condorcet).** With $n$ independent agents each correct with probability
+$p>0.5$, a majority vote is correct with probability
+$$ P_{\text{maj}} = \sum_{i=\lceil n/2\rceil}^{n}\binom{n}{i}p^{\,i}(1-p)^{\,n-i}, $$
+which **increases with $n$** and $\to 1$ as $n\to\infty$ — the Condorcet Jury Theorem. For $p=0.7$,
+three agents give $P_{\text{maj}} = 3(0.7)^2(0.3) + (0.7)^3 = 0.441 + 0.343 = 0.784 > 0.7$: the trio
+beats any single member. **The independence caveat is mathematical, not just practical:** the formula
+assumes independent correctness. If agents' errors are perfectly correlated, the vote equals one agent
+($P_{\text{maj}}=p$), and if $p<0.5$ (worse than chance), adding agents makes the majority *worse*
+($\to 0$). So the gain is real only when agents are both better-than-chance *and* decorrelated — which
+is exactly why you engineer diversity into the panel.
+
+## Hands-on implementation
+
+Majority voting over agents' answers across two rounds: in round 1 one agent is wrong but the majority
+is still correct; after a debate round they converge to unanimity. The aggregation that turns diverse,
+imperfect agents into a reliable answer.
+
+<CodeTutorial
+  title="Multi-agent debate with majority voting"
+  exerciseId="debate-vote"
+  language="python"
+  setup={`# No dependencies — aggregate agents' answers by majority vote.`}
+  starter={`from collections import Counter
+
+# three agents answer a multiple-choice question; the true answer is "B".
+agent_answers = {
+    "round1": {"a1": "B", "a2": "C", "a3": "B"},   # a2 disagrees -> majority still B
+    "round2": {"a1": "B", "a2": "B", "a3": "B"},   # after seeing others, a2 converges
+}
+
+def majority(votes):
+    # TODO: return (winning_answer, count_for_winner, total_votes)
+    raise NotImplementedError
+
+for rnd in ["round1", "round2"]:
+    ans, n, total = majority(agent_answers[rnd])
+    print(rnd, "->", ans, "(", n, "/", total, "agree )")`}
+  solution={`from collections import Counter
+
+agent_answers = {
+    "round1": {"a1": "B", "a2": "C", "a3": "B"},
+    "round2": {"a1": "B", "a2": "B", "a3": "B"},
+}
+
+def majority(votes):
+    counts = Counter(votes.values())
+    top, n = counts.most_common(1)[0]
+    return top, n, len(votes)
+
+for rnd in ["round1", "round2"]:
+    ans, n, total = majority(agent_answers[rnd])
+    print(rnd, "->", ans, "(", n, "/", total, "agree )")`}
+  expectedOutput={`round1 -> B ( 2 / 3 agree )
+round2 -> B ( 3 / 3 agree )`}
+>
+In round 1, agent a2 is wrong (C) but the independent majority still lands on the correct B — the
+single dissenter is outvoted. After a debate round where agents see each other's reasoning, a2 revises
+and the panel is unanimous. This only works because a1 and a3 didn't make the <em>same</em> mistake as
+a2; correlated errors would have produced a confident wrong majority.
+</CodeTutorial>
+
+## Real-world applications
+
+Debate and self-consistency (sampling multiple reasoning paths and voting) measurably improve accuracy
+on math and reasoning benchmarks; adversarial proposer/critic setups surface flaws a single pass misses;
+judge agents arbitrate between candidate answers in many eval and agent pipelines ([[s9-m1-l1]]). Dynamic
+orchestration — choosing the pattern per task — is how production systems avoid paying debate's cost on
+easy questions. The independence requirement is the practical catch teams repeatedly rediscover: a
+"panel" of the same model with the same prompt is one agent in a trench coat.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Improving Factuality and Reasoning in Language Models through Multiagent Debate" source="Du et al., 2023 (arXiv)" url="https://arxiv.org/abs/2305.14325">
+    Agents debate over multiple rounds and converge, improving factuality and reasoning over a single
+    model.
+  </Resource>
+  <Resource kind="paper" title="Self-Consistency Improves Chain of Thought Reasoning in Language Models" source="Wang et al., 2022 (arXiv)" url="https://arxiv.org/abs/2203.11171">
+    Sample multiple reasoning paths and majority-vote the answer — the single-model analogue of debate,
+    with the voting math.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="hard" required={true} hints={["Condorcet: majority of n agents, each correct w.p. p>0.5.", "Compute for p=0.7, n=3; what if errors correlate?"]} solution={"The Condorcet Jury Theorem: with n independent agents each correct with probability p>0.5, the majority vote is correct with P_maj = Σ_{i=⌈n/2⌉}^{n} C(n,i) p^i (1−p)^(n−i), which increases with n and tends to 1 as n→∞. For p=0.7, n=3: the majority is right if at least 2 of 3 are right = C(3,2)(0.7)^2(0.3) + C(3,3)(0.7)^3 = 3·0.49·0.3 + 0.343 = 0.441 + 0.343 = 0.784, which exceeds the single-agent 0.7. The result REQUIRES two conditions: (1) each agent is better than chance (p>0.5) — if p<0.5, adding agents makes the majority worse, tending to 0; and (2) agents are independent — if their errors are perfectly correlated the vote just equals one agent (P_maj = p) with no gain. So debate/voting helps only with a panel that is both better-than-chance and decorrelated, which is why you deliberately diversify prompts, roles, models, or tools."}>
+State the Condorcet Jury Theorem, compute the majority-correct probability for 3 independent agents at
+$p=0.7$, and explain the two conditions the result depends on.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Same model + same prompt = ?", "Where does independence come from?"]} solution={"Debate/majority voting improves on a single agent only when the agents fail independently, because the whole benefit (Condorcet) relies on one agent's error being unlikely to coincide with the others'. A panel of the identical model with the identical prompt makes highly correlated errors — faced with a question it gets wrong, it tends to get it wrong the same way every time, so three copies confidently agree on the same wrong answer and the majority is no more reliable than one agent (P_maj = p), while costing 3× the calls. You engineer independence by diversifying the agents: different prompts or framings, different assigned roles (proposer vs. critic, adversarial roles), different models, different tools/context, or different reasoning paths (temperature/sampling). The more decorrelated their failure modes, the more the vote gains — otherwise debate just multiplies cost without improving accuracy."}>
+Explain why debate/voting fails to help when all agents are the same model with the same prompt, and
+how you engineer the independence that makes it work.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s7-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "Multi-agent debate improves accuracy primarily by:",
+      options: [
+        "Using a larger model for one agent",
+        "Having independent agents propose and critique, so errors are caught and a majority/judge settles the answer",
+        "Removing the need for any aggregation",
+        "Lowering the temperature to zero",
+      ],
+      answer: 1,
+      explanation: "Independent perspectives catch each other's mistakes; aggregation (vote/judge) turns diversity into reliability.",
+    },
+    {
+      prompt: "The Condorcet Jury Theorem says majority vote improves with more agents only if each agent is:",
+      options: [
+        "Using the same prompt",
+        "Better than chance (p > 0.5) AND making independent errors",
+        "The largest available model",
+        "Always correct",
+      ],
+      answer: 1,
+      explanation: "p>0.5 and independence are both required; correlated errors or p<0.5 remove (or reverse) the gain.",
+    },
+    {
+      prompt: "Dynamic orchestration means:",
+      options: [
+        "Always using the same fixed multi-agent topology",
+        "Choosing at runtime how many agents, which roles, and which collaboration pattern a task needs",
+        "Never using more than one agent",
+        "Routing only by token count",
+      ],
+      answer: 1,
+      explanation: "It's routing applied to topology — match the collaboration structure (and its cost) to the task.",
+    },
+  ]}
+/>

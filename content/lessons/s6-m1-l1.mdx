@@ -1,0 +1,213 @@
+## Intuitive explanation
+
+Tools are how an agent *acts on the world* — search the web, query a database, read a file, call an
+API, run code. You met the tool-calling loop in [[s2-m2-l3]] and tool selection in [[s3-m2-l3]]; this
+lesson is about *designing the tools themselves* so an agent can use them reliably. The core realization:
+a tool's **schema and description are a user interface — for the model.** Just as a confusing button
+leads a human astray, a vague tool definition leads the model to pick the wrong tool or pass the wrong
+arguments.
+
+A good tool definition answers three questions unambiguously: *what does this do* (description), *when
+should I use it* (and when not), and *what arguments does it take* (a typed schema). Get these right and
+tool selection becomes reliable; get them wrong and no amount of prompting fixes an agent that keeps
+calling the wrong thing with malformed inputs. Integrating external systems — DBs, files, APIs, code —
+is then mostly a matter of wrapping each behind one of these clean, validated interfaces.
+
+## Technical deep dive
+
+**The anatomy of a tool definition:**
+
+- **Name** — short, unambiguous, action-oriented (`search_docs`, not `tool1`).
+- **Description** — written *for the model as decider*: what it does, *when to use it and when not*,
+  ideally a one-line trigger example ([[s3-m2-l3]]).
+- **Input schema** — a JSON-Schema-style contract: each parameter's type, which are required, allowed
+  values. This is what lets you *validate arguments before executing*.
+
+**Validate before you execute.** Models sometimes emit arguments of the wrong type or omit required
+ones. Check the arguments against the schema first and return a *correctable error message* as an
+observation ([[s3-m2-l3]]) — never pass unvalidated model output straight into a database query or file
+path. Validation is both a reliability feature (the agent can fix its call) and a security boundary (the
+schema constrains what reaches the real system).
+
+**Common integration categories**, each wrapped as a tool:
+
+```mermaid
+flowchart LR
+  A["agent"] --> T["tool layer<br/>(schema + validation)"]
+  T --> API["HTTP APIs"]
+  T --> DB["databases (SQL)"]
+  T --> FS["files"]
+  T --> CODE["code execution"]
+  T --> WEB["web / browser"]
+```
+
+Each category has its own hazards (a DB tool must not allow arbitrary SQL injection via the model; a
+file tool must constrain paths; a code tool must be sandboxed, [[s6-m1-l2]]) — but all share the same
+shape: a typed, validated, well-described interface between the agent and the real system.
+
+<Callout variant="key" title="Design tools for the model, validate for the system">
+The description and schema are the model's UI — write them so the right tool is the obvious choice. The
+validation layer is the system's guard — assume the model will sometimes send garbage, and reject it
+with a helpful error before it touches anything real.
+</Callout>
+
+## Mathematical foundations
+
+Tool design is the lever on the selection reliability from [[s3-m2-l3]]. Over an $n$-step task with
+per-step correct-tool-and-args probability $p$, whole-task success scales as $p^{\,n}$. A tool
+definition affects *two* factors of $p$: choosing the right tool (driven by name/description clarity)
+and supplying valid arguments (driven by schema clarity + validation). If description quality raises
+selection accuracy from $p_s$ to $p_s'$ and schema+validation raises argument validity from $p_a$ to
+$p_a'$, then $p = p_s\,p_a \to p_s'\,p_a'$, and the whole-task gain is the ratio
+$(p_s'p_a'/p_sp_a)^{\,n}$ — compounded over every step. This is why a few hours spent sharpening tool
+descriptions and schemas often buys more end-to-end reliability than swapping in a bigger model: the
+improvement is multiplied across the entire loop.
+
+## Hands-on implementation
+
+A tool with a typed schema and a validator that checks arguments *before* executing — returning a
+correctable error for a missing required field or a wrong type, instead of crashing or sending bad data
+downstream.
+
+<CodeTutorial
+  title="A typed tool schema with argument validation"
+  exerciseId="tool-schema"
+  language="python"
+  setup={`# No dependencies — validate model-supplied args against a JSON-Schema-style contract.`}
+  starter={`TYPES = {"string": str, "number": (int, float), "integer": int}
+
+def validate(args, schema):
+    # TODO: for each property in schema["properties"]:
+    #   - if it's in schema["required"] and missing from args -> return "missing required arg: <name>"
+    #   - if present but wrong Python type (per TYPES) -> return "arg <name> must be <type>"
+    # return None if everything is valid.
+    raise NotImplementedError
+
+send_email = {
+    "name": "send_email",
+    "description": "Send an email. Use ONLY when the user explicitly asks to email someone.",
+    "properties": {"to": {"type": "string"}, "subject": {"type": "string"},
+                   "priority": {"type": "integer"}},
+    "required": ["to", "subject"],
+}
+
+def call(tool, args):
+    err = validate(args, tool)
+    if err:
+        return "error: " + err
+    return "sent to " + args["to"]
+
+print(call(send_email, {"to": "a@b.com", "subject": "hi"}))
+print(call(send_email, {"to": "a@b.com"}))
+print(call(send_email, {"to": "a@b.com", "subject": "hi", "priority": "high"}))`}
+  solution={`TYPES = {"string": str, "number": (int, float), "integer": int}
+
+def validate(args, schema):
+    for name, spec in schema["properties"].items():
+        if name in schema.get("required", []) and name not in args:
+            return "missing required arg: " + name
+        if name in args and not isinstance(args[name], TYPES[spec["type"]]):
+            return "arg " + name + " must be " + spec["type"]
+    return None
+
+send_email = {
+    "name": "send_email",
+    "description": "Send an email. Use ONLY when the user explicitly asks to email someone.",
+    "properties": {"to": {"type": "string"}, "subject": {"type": "string"},
+                   "priority": {"type": "integer"}},
+    "required": ["to", "subject"],
+}
+
+def call(tool, args):
+    err = validate(args, tool)
+    if err:
+        return "error: " + err
+    return "sent to " + args["to"]
+
+print(call(send_email, {"to": "a@b.com", "subject": "hi"}))
+print(call(send_email, {"to": "a@b.com"}))
+print(call(send_email, {"to": "a@b.com", "subject": "hi", "priority": "high"}))`}
+  expectedOutput={`sent to a@b.com
+error: missing required arg: subject
+error: arg priority must be integer`}
+>
+The valid call goes through; the call missing `subject` and the one passing a string where an integer
+is required are caught with specific, correctable messages the agent can act on — before anything is
+actually sent. That validation layer is both the reliability feature (the model can fix its call) and
+the security boundary (only schema-conforming data reaches the real email system).
+</CodeTutorial>
+
+## Real-world applications
+
+Every production agent ships a tool layer like this: typed schemas (often generated from Pydantic models
+or JSON Schema), descriptions tuned through real failures, and a validation/dispatch layer in front of
+each integration. Provider tool-calling APIs ([[s2-m2-l3]]) take exactly this schema shape. The quality
+of these definitions is one of the highest-leverage factors in whether an agent works — teams routinely
+fix "the agent keeps misusing tool X" not by changing the model but by rewriting X's description and
+tightening its schema. MCP ([[s6-m2-l1]]) standardizes this interface so tools are portable across
+agents.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="Building effective agents" source="Anthropic" url="https://www.anthropic.com/engineering/building-effective-agents">
+    Includes concrete, battle-tested guidance on designing tool interfaces (descriptions, schemas) an
+    agent can use reliably.
+  </Resource>
+  <Resource kind="docs" title="JSON Schema" source="json-schema.org" url="https://json-schema.org/learn/getting-started-step-by-step">
+    The standard for describing and validating structured inputs — the basis of tool input schemas.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["The description/schema is the model's UI.", "Why validate before executing?"]} solution={"A tool definition should answer three things unambiguously: (1) what it does (a description written for the model as decider), (2) when to use it and when NOT to (ideally with a trigger example), and (3) what arguments it takes (a typed schema marking required fields and types). You validate arguments against the schema before executing for two reasons. Reliability: models sometimes emit wrong-typed or missing arguments, and returning a specific, correctable error as an observation lets the agent fix its call rather than crashing the run. Security: the schema is a boundary that constrains what model-generated data can reach the real system (database, file path, email), so you never pass unvalidated model output straight into a sensitive operation. In short, the description/schema is the model's UI (design it so the right tool is obvious) and the validator is the system's guard (assume the model will sometimes send garbage and reject it helpfully)."}>
+What three things should a tool definition communicate, and why do you validate arguments against the
+schema before executing the tool?
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["It affects two factors of per-step p.", "Compounding over n steps."]} solution={"Over an n-step task with per-step success p, whole-task success scales as p^n. A tool definition influences two factors of p: the probability of selecting the right tool (driven by a clear name and description that says when/when-not to use it) and the probability of supplying valid arguments (driven by a clear typed schema plus validation that returns correctable errors). So p = p_select · p_args, and improving both raises p, which is then compounded across every one of the n steps — the end-to-end gain is (p'/p)^n. That exponential multiplication is why sharpening tool descriptions and schemas often improves whole-task reliability more than upgrading to a bigger model: the model upgrade raises raw capability, but better tool design raises the per-step success rate that gets raised to the n-th power across the entire loop."}>
+Explain, using the $p^n$ reliability model, why improving a tool's description and schema can raise
+end-to-end agent reliability more than switching to a larger model.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s6-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "A tool's description and schema are best understood as:",
+      options: [
+        "Documentation only engineers read",
+        "A user interface for the model — telling it what the tool does, when to use it, and what args to pass",
+        "An optional performance optimization",
+        "A way to make the model deterministic",
+      ],
+      answer: 1,
+      explanation: "The model decides from the name/description/schema, so clarity there directly drives correct tool use.",
+    },
+    {
+      prompt: "You validate tool arguments against the schema before executing because it:",
+      options: [
+        "Speeds up the model",
+        "Lets the agent fix a bad call (reliability) and stops malformed data reaching the real system (security)",
+        "Removes the need for a description",
+        "Guarantees the model never errs",
+      ],
+      answer: 1,
+      explanation: "Validation returns a correctable error and acts as a boundary; never pass unvalidated model output downstream.",
+    },
+    {
+      prompt: "The most reliable fix for 'the agent keeps calling the wrong tool' is usually:",
+      options: [
+        "A larger model, always",
+        "Sharpening the tool's name/description (when-to-use-and-not) and tightening its schema",
+        "Removing all tools",
+        "Raising the temperature",
+      ],
+      answer: 1,
+      explanation: "Selection accuracy is driven by the tool's UI; per-step gains compound over the whole task via p^n.",
+    },
+  ]}
+/>

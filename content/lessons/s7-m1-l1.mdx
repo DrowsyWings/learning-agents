@@ -1,0 +1,201 @@
+## Intuitive explanation
+
+One agent, one context, one loop ([[s3-m1-l2]]) hits limits: a single context can't hold everything, one
+prompt can't be expert at everything, and a lone loop can't do two things at once. **Multi-agent
+systems** split a problem across several agents that each handle a piece and coordinate. We previewed
+this with hierarchical agents ([[s3-m3-l1]]); now we make the coordination itself the subject.
+
+The three questions every multi-agent system must answer: **how do agents communicate** (what messages,
+in what format), **how is work divided** (who does what), and **how is shared state managed** (how do
+they see each other's results without clobbering them). Get these right and the system scales beyond one
+agent's reach; get them wrong and you get chaos — agents duplicating work, contradicting each other, or
+flooding one another with noise. Coordination, not raw agent power, is the hard part.
+
+## Technical deep dive
+
+**Communication.** Agents exchange structured **messages** — typically `{from, to, type, content}`.
+Keep them structured (not free-form prose) so routing and parsing are reliable. Two broad styles:
+
+- **Direct messaging** — an agent addresses another specifically ("researcher → writer: here are the
+  sources"). Simple, explicit, but wiring grows with the number of pairs.
+- **Blackboard / shared store** — agents read and write a common workspace; no one addresses anyone
+  directly. Decouples agents and scales better, at the cost of needing careful read/write discipline.
+
+**Task allocation.** Deciding who does what:
+
+- **Role-based** — fixed specialists (researcher, coder, writer); route each task to the matching role.
+- **Market / bidding** — agents "bid" on tasks by capability/availability; the best-fit, least-loaded
+  agent wins. Good for load-balancing.
+- **Coordinator-assigned** — a dispatcher assigns tasks (the supervisor pattern, [[s7-m1-l2]]).
+
+**Shared state.** A common store (the blackboard) holds intermediate results so agents build on each
+other. The hazards are the classic concurrency ones: two agents overwriting the same slot, or reading a
+stale value. Keep writes append-only or scoped per-agent where possible to avoid conflicts.
+
+```mermaid
+flowchart TB
+  CO["coordinator"] -->|assign by skill + load| R["researcher"]
+  CO --> C["coder"]
+  CO --> W["writer"]
+  R -->|post result| BB["shared blackboard"]
+  C -->|post result| BB
+  W -->|post result| BB
+  BB -->|read others' work| R
+```
+
+<Callout variant="key" title="Coordination overhead is real">
+Every message, hand-off, and shared-state read costs tokens and latency, and adds a place for things to
+go wrong. More agents is not automatically better — add an agent only when the division of labor buys
+more than the coordination it costs ([[s7-m2-l2]]).
+</Callout>
+
+## Mathematical foundations
+
+Two forces pull in opposite directions. **The win:** splitting a task of total context $N$ across $k$
+specialized agents gives each $\approx N/k$ context, so per-agent cost drops from $O(N^2)$ to
+$O((N/k)^2)$ and the summed cost to $N^2/k$ ([[s3-m3-l1]]) — plus parallelism on independent subtasks.
+**The cost:** if every agent may message every other, the communication channels grow as
+$\binom{k}{2}=\tfrac{k(k-1)}{2}=O(k^2)$. So as $k$ rises, compute-per-agent falls but coordination
+grows quadratically — there's an optimum team size beyond which added coordination overhead outweighs
+the parallelism gain. A blackboard mitigates this: agents write to one shared store instead of all pairs
+messaging, collapsing the $O(k^2)$ channels toward $O(k)$ reads/writes. This is the quantitative reason
+real systems favor a coordinator or shared store over fully-connected agent meshes.
+
+## Hands-on implementation
+
+A coordinator that allocates each task to the skill-matched, least-loaded worker, with results posted to
+a shared blackboard — role-based allocation plus load balancing, the backbone of a coordinated team.
+
+<CodeTutorial
+  title="Skill- and load-aware task allocation with a blackboard"
+  exerciseId="task-alloc"
+  language="python"
+  setup={`# No dependencies — a coordinator assigns tasks; workers post to a shared store.`}
+  starter={`workers = {
+    "researcher": {"skills": {"search", "read"}, "load": 0},
+    "coder":      {"skills": {"code", "test"},   "load": 0},
+    "writer":     {"skills": {"write", "edit"},  "load": 0},
+}
+tasks = [("find sources", "search"), ("write draft", "write"),
+         ("run tests", "test"), ("edit draft", "edit"), ("read papers", "read")]
+
+def assign(skill):
+    # TODO: among workers whose skills include the given skill, pick the least-loaded
+    # (break ties by name). Increment that worker's load and return its name.
+    raise NotImplementedError
+
+blackboard = []
+for name, skill in tasks:
+    blackboard.append((name, assign(skill)))
+
+for name, w in blackboard:
+    print(name, "->", w)
+print("loads:", {w: workers[w]["load"] for w in sorted(workers)})`}
+  solution={`workers = {
+    "researcher": {"skills": {"search", "read"}, "load": 0},
+    "coder":      {"skills": {"code", "test"},   "load": 0},
+    "writer":     {"skills": {"write", "edit"},  "load": 0},
+}
+tasks = [("find sources", "search"), ("write draft", "write"),
+         ("run tests", "test"), ("edit draft", "edit"), ("read papers", "read")]
+
+def assign(skill):
+    cands = [w for w, info in workers.items() if skill in info["skills"]]
+    cands.sort(key=lambda w: (workers[w]["load"], w))
+    chosen = cands[0]
+    workers[chosen]["load"] += 1
+    return chosen
+
+blackboard = []
+for name, skill in tasks:
+    blackboard.append((name, assign(skill)))
+
+for name, w in blackboard:
+    print(name, "->", w)
+print("loads:", {w: workers[w]["load"] for w in sorted(workers)})`}
+  expectedOutput={`find sources -> researcher
+write draft -> writer
+run tests -> coder
+edit draft -> writer
+read papers -> researcher
+loads: {'coder': 1, 'researcher': 2, 'writer': 2}`}
+>
+Each task goes to a worker that has the required skill, and among equally-skilled workers to the least
+loaded one, so work spreads out instead of piling on one agent. Results land on the shared blackboard
+where any agent can read them. Swap the fixed skill map for capability bids and this becomes a market
+allocation; the coordinate-then-share shape is the same.
+</CodeTutorial>
+
+## Real-world applications
+
+Frameworks like AutoGen and CrewAI are built around multi-agent conversation and role-based teams;
+Anthropic's multi-agent research system uses a lead agent that spawns and coordinates subagents over a
+shared task. Blackboard-style shared state appears wherever agents must build on each other's partial
+results. The coordination choices here — message format, allocation policy, shared-state discipline —
+are exactly what you tune when a multi-agent system underperforms a single agent (a real and common
+outcome when coordination overhead isn't justified, [[s7-m2-l2]]).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="How we built our multi-agent research system" source="Anthropic" url="https://www.anthropic.com/engineering/built-multi-agent-research-system">
+    A detailed, practical account of coordinating a lead agent and subagents — communication, task
+    division, and shared state in production.
+  </Resource>
+  <Resource kind="paper" title="AutoGen: Enabling Next-Gen LLM Applications via Multi-Agent Conversation" source="Wu et al., 2023 (arXiv)" url="https://arxiv.org/abs/2308.08155">
+    A framework formalizing agent communication and coordination as structured conversations.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="hard" required={true} hints={["Context win scales as N^2/k.", "Channels grow as C(k,2)=O(k^2)."]} solution={"Two opposing forces set an optimal team size. Benefit: splitting a task of total context N across k specialized agents gives each ~N/k context, dropping per-agent cost from O(N^2) to O((N/k)^2) and the summed cost to N^2/k, plus parallelism on independent subtasks — so compute-per-agent falls as k grows. Cost: if every agent can message every other, the number of communication channels is C(k,2)=k(k−1)/2 = O(k^2), so coordination overhead (messages, hand-offs, shared reads, and the failure surface they add) grows quadratically in k. Because compute-per-agent falls (roughly ~1/k) while coordination rises (~k^2), total cost is U-shaped in k: beyond some optimum, added coordination overhead outweighs the parallelism/context gains, so more agents makes the system slower and less reliable. A blackboard (shared store) mitigates this by replacing all-pairs messaging with one store each agent reads/writes, collapsing channels from O(k^2) toward O(k) and pushing the optimal team size higher."}>
+Explain, using the context-cost and communication-channel scalings, why there is an optimal multi-agent
+team size, and how a blackboard changes the trade-off.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Direct vs blackboard.", "What's the shared-state hazard?"]} solution={"Direct messaging has agents address one another specifically (researcher → writer): it's explicit and simple, but the wiring grows with the number of agent pairs (toward O(k^2)) and tightly couples agents. A blackboard (shared store) has agents read and write a common workspace without addressing anyone: it decouples agents, scales better (each agent does O(1) reads/writes to one store rather than messaging all peers), and lets any agent build on others' posted results. The main hazard of shared mutable state is concurrency conflicts: two agents overwriting the same slot (lost update) or reading a stale value before another finishes writing. Mitigate by keeping writes append-only or scoped per-agent, versioning entries, or serializing writes to a slot, so agents never silently clobber or misread each other's work."}>
+Contrast direct messaging with a blackboard for agent communication, and name the main hazard of shared
+mutable state and how to mitigate it.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s7-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "The hard part of multi-agent systems is primarily:",
+      options: [
+        "Making each agent's model bigger",
+        "Coordination — communication, task division, and shared-state management",
+        "Removing all tools",
+        "Lowering temperature",
+      ],
+      answer: 1,
+      explanation: "Agents coordinate or they duplicate work, contradict each other, and flood one another with noise.",
+    },
+    {
+      prompt: "A blackboard (shared store) is preferred over all-pairs direct messaging because it:",
+      options: [
+        "Makes agents deterministic",
+        "Decouples agents and collapses communication from ~O(k²) channels toward O(k) reads/writes",
+        "Eliminates the need for task allocation",
+        "Requires exactly two agents",
+      ],
+      answer: 1,
+      explanation: "Each agent reads/writes one store instead of messaging every peer, mitigating quadratic coordination growth.",
+    },
+    {
+      prompt: "Adding more agents to a system is justified when:",
+      options: [
+        "Always — more agents is always better",
+        "The division of labor (context split + parallelism) buys more than the coordination overhead it adds",
+        "Only when there is exactly one task",
+        "Never — one agent is always best",
+      ],
+      answer: 1,
+      explanation: "Compute-per-agent falls ~1/k but coordination grows ~k²; there's an optimal team size, not 'more is better'.",
+    },
+  ]}
+/>
