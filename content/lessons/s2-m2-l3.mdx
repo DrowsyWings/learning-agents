@@ -1,0 +1,215 @@
+## Intuitive explanation
+
+An LLM only produces text. It can't check today's weather, query your database, or do reliable
+arithmetic. **Tool calling** (a.k.a. function calling) is the bridge: you describe some functions to
+the model, and when it needs one, it emits a **structured request** — "call `get_weather` with
+`{city: 'Paris'}`" — instead of guessing the answer. *Your code* runs the function and hands the
+result back. The model then continues with real data.
+
+This is the single most important mechanic in the whole curriculum, because **an agent is essentially
+a loop around tool calling** ([[s3-m1-l1]]). Master the loop here and the agent in Stage 3 will feel
+inevitable.
+
+<Callout variant="key" title="The model does not run your code">
+A tool call is just a message: a function name plus JSON arguments the model wants invoked. The model
+never executes anything — your harness does, then returns the result. That boundary is what lets you
+gate, sandbox, and audit what agents actually do ([[s6-m1-l2]], [[s9-m2-l2]]).
+</Callout>
+
+## Technical deep dive
+
+**1. Declare tools.** Each tool has a name, a description (the model reads this to decide *when* to use
+it — be prescriptive), and a JSON Schema for its arguments ([[s2-m2-l2]]). You pass these with the
+request.
+
+**2. The model decides.** Given the conversation and the tool list, the model either answers directly
+or emits one or more **tool-use** requests (structured objects, not prose). Low temperature keeps the
+arguments stable ([[s2-m1-l2]]).
+
+**3. You execute and return.** Your harness parses each tool call, runs the corresponding function,
+and appends the result to the conversation as a **tool-result** message (tagged with the call's id so
+the model can match request to result).
+
+**4. Loop.** You send the updated conversation back. The model may call more tools, or produce a final
+answer. Repeat until it stops calling tools — with a **step budget** so a confused model can't loop
+forever ([[s3-m3-l2]]).
+
+```mermaid
+flowchart TB
+  U["user message + tool schemas"] --> M["model"]
+  M -->|"tool_use: name + args"| X["your harness runs the function"]
+  X -->|"tool_result (by id)"| M
+  M -->|"no more tools"| A["final answer"]
+```
+
+**Parallel tool calls.** Modern models can request several tools in one turn (e.g. look up two cities
+at once). Execute them, then return *all* results together in the next message. Also handle the
+failure path: if a tool errors, return the error as the result (flagged) so the model can adapt rather
+than crash.
+
+## Mathematical foundations
+
+No new math — tool calling is **structured output** ([[s2-m2-l2]]) applied to function invocation,
+often enforced by the same constrained-decoding mask ($\tilde p_i \propto p_i\,\mathbf 1[i\in A]$) so
+the emitted call provably matches the tool's argument schema. The intelligence is in *when* and *which*
+tool to call (a learned decision from pretraining + instruction tuning), not in any new equation.
+
+## Hands-on implementation
+
+Build a complete tool-calling loop against a **mock** model that deterministically decides to call a
+tool and then answers from the result. This is the skeleton of every agent.
+
+<CodeTutorial
+  title="A tool-calling loop from scratch (mock model)"
+  exerciseId="tool-loop"
+  language="python"
+  setup={`# No dependencies — the mock model stands in for a real tool-calling API.`}
+  starter={`import json
+
+# ---- tools your harness can execute ----
+def add(a, b): return a + b
+TOOLS = {"add": add}
+TOOL_SCHEMAS = [{
+    "name": "add",
+    "description": "Add two numbers. Use for any arithmetic sum.",
+    "input_schema": {"type": "object",
+                     "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                     "required": ["a", "b"]},
+}]
+
+class MockToolModel:
+    """Turn 1: request add(2,3). Turn 2 (after a tool result): final answer."""
+    def respond(self, messages):
+        saw_result = any(m["role"] == "tool" for m in messages)
+        if not saw_result:
+            return {"type": "tool_use", "id": "call_1", "name": "add",
+                    "input": {"a": 2, "b": 3}}
+        result = next(m["content"] for m in messages if m["role"] == "tool")
+        return {"type": "text", "text": f"The sum is {result}."}
+
+def run(model, user):
+    messages = [{"role": "user", "content": user}]
+    # TODO: loop — call model; if tool_use, execute + append tool result; if text, return it.
+    # Add a step budget (e.g. 5) to prevent infinite loops.
+    raise NotImplementedError
+
+print(run(MockToolModel(), "What is 2 + 3?"))`}
+  solution={`import json
+
+def add(a, b): return a + b
+TOOLS = {"add": add}
+TOOL_SCHEMAS = [{
+    "name": "add",
+    "description": "Add two numbers. Use for any arithmetic sum.",
+    "input_schema": {"type": "object",
+                     "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                     "required": ["a", "b"]},
+}]
+
+class MockToolModel:
+    def respond(self, messages):
+        saw_result = any(m["role"] == "tool" for m in messages)
+        if not saw_result:
+            return {"type": "tool_use", "id": "call_1", "name": "add",
+                    "input": {"a": 2, "b": 3}}
+        result = next(m["content"] for m in messages if m["role"] == "tool")
+        return {"type": "text", "text": f"The sum is {result}."}
+
+def run(model, user, max_steps=5):
+    messages = [{"role": "user", "content": user}]
+    for _ in range(max_steps):
+        reply = model.respond(messages)
+        if reply["type"] == "text":
+            return reply["text"]
+        # tool_use: record the request, execute, append the result by id
+        messages.append({"role": "assistant", "content": reply})
+        fn = TOOLS.get(reply["name"])
+        try:
+            out = fn(**reply["input"]) if fn else f"unknown tool: {reply['name']}"
+            is_error = fn is None
+        except Exception as e:                      # tool failure path
+            out, is_error = f"error: {e}", True
+        messages.append({"role": "tool", "tool_use_id": reply["id"],
+                         "content": out, "is_error": is_error})
+    return "step budget exhausted"
+
+print(run(MockToolModel(), "What is 2 + 3?"))`}
+  expectedOutput={`The sum is 5.`}
+>
+Trace the loop: the model requests `add(2,3)` → your harness runs it → appends `tool_result = 5` → the
+model answers "The sum is 5." The `max_steps` budget and the `is_error` path are not optional extras —
+they're what keep a real agent from looping forever or crashing on a bad tool call.
+</CodeTutorial>
+
+## Real-world applications
+
+Everything agentic is built on this: web search, database queries, code execution, file I/O, API
+calls ([[s6-m1-l1]]). The **Model Context Protocol** ([[s6-m2-l1]]) standardizes how tools are
+discovered and called across apps. Multi-agent systems ([[s7-m1-l1]]) are often just agents exposing
+*other agents* as tools. The reasoning patterns of Stage 3 (ReAct, [[s3-m2-l1]]) wrap exactly this
+loop with a "think before you act" step.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Tool use (function calling) overview" source="Anthropic" url="https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/overview">
+    The canonical mechanics: tool schemas, tool_use/tool_result blocks, parallel calls, and the loop.
+  </Resource>
+  <Resource kind="paper" title="Toolformer: Language Models Can Teach Themselves to Use Tools" source="Schick et al., 2023 (arXiv)" url="https://arxiv.org/abs/2302.04761">
+    A foundational research result on models learning when and how to call tools — useful context for
+    why tool-calling works at all.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" required={true} hints={["Who actually executes the function?", "What is the model's output, exactly?"]} solution={"The model never executes code. A tool call is a structured message containing a function name and JSON arguments the model wants invoked; the harness (your code) parses it, runs the real function, and returns the result as a tool-result message tagged with the call id. This client-side execution boundary is what lets you validate arguments, require approval, sandbox, and audit actions — the model only proposes, your code disposes."}>
+Explain precisely what a tool call is and who executes it, and why that execution boundary matters for
+safety.
+</Exercise>
+
+<Exercise kind="coding" difficulty="medium" hints={["Add a second entry to TOOLS and TOOL_SCHEMAS.", "Decide which tool by the user text or by the model's choice.", "Return all results before the model answers."]} solution={"Add e.g. def multiply(a,b): return a*b to TOOLS and a matching schema. The loop already dispatches by reply['name'], so it supports multiple tools without change — only the model's choice differs. For parallel calls, let respond() return a list of tool_use objects; execute each, append one tool-result per id, then send them all back in the next turn before the model produces its final answer. Keep the step budget and is_error path."}>
+Extend the harness to support a second tool (`multiply`) and describe how you'd handle a turn where
+the model requests *two* tool calls at once.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m2-l3-quiz"
+  questions={[
+    {
+      prompt: "When a model 'calls a tool', what does it actually emit?",
+      options: [
+        "Executable machine code it runs itself",
+        "A structured request naming a function and its JSON arguments, for your harness to execute",
+        "A fine-tuned checkpoint",
+        "A streaming token with no structure",
+      ],
+      answer: 1,
+      explanation: "The model proposes a structured call; your code executes it and returns the result. The model never runs code.",
+    },
+    {
+      prompt: "Why must a tool-calling loop include a step budget?",
+      options: [
+        "To increase temperature over time",
+        "To prevent an infinite loop if the model keeps calling tools without converging",
+        "To reduce the context window",
+        "Because tools are free",
+      ],
+      answer: 1,
+      explanation: "A bounded number of steps guarantees termination even when the model gets stuck — a core reliability concern (s3-m3-l2).",
+    },
+    {
+      prompt: "When a tool raises an error, the correct behavior is to:",
+      options: [
+        "Crash the whole agent",
+        "Return the error back to the model as a (flagged) tool result so it can adapt",
+        "Silently drop the tool call",
+        "Retry forever",
+      ],
+      answer: 1,
+      explanation: "Returning the error as a result lets the model recover (retry differently, pick another tool, or explain) instead of crashing.",
+    },
+  ]}
+/>

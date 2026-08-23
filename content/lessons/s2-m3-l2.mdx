@@ -1,0 +1,188 @@
+## Intuitive explanation
+
+Prompting steers a frozen model. **Fine-tuning** changes the model's weights by training it further on
+your data — useful when you need a behavior, format, or domain style that prompting can't reliably
+produce, or when you want a smaller/cheaper model to match a bigger one on a narrow task. But full
+fine-tuning of a large model is expensive: you'd update *all* the billions of parameters and store a
+full copy.
+
+**LoRA** (Low-Rank Adaptation) is the trick that made fine-tuning cheap: freeze the original weights
+and train tiny "adapter" matrices alongside them. **QLoRA** adds **quantization** — storing the frozen
+weights in 4-bit precision — so a model that wouldn't fit on your GPU in full precision suddenly does.
+Together they let you fine-tune large models on a single consumer or modest cloud GPU.
+
+<Callout variant="warning" title="This lesson is conceptual + external labs">
+Actual fine-tuning needs a GPU and heavy libraries, so there's no in-app training here. You'll learn
+the math and the decision framework, and the code shows the *parameter arithmetic* that makes LoRA
+work. Run real fine-tuning jobs locally/in the cloud using the linked resources.
+</Callout>
+
+## Technical deep dive
+
+**When to fine-tune (the decision).** Try these first, in order: better prompting ([[s2-m2-l1]]),
+few-shot examples, retrieval ([[s5-m3-l1]]). Fine-tune when you have a *persistent* need prompting
+can't meet: a consistent output style/format, a specialized domain vocabulary, latency/cost wins from
+a smaller specialized model, or baking in behavior you don't want to spend context tokens on every
+call. Fine-tuning teaches *behavior/style*; it is **not** a good way to inject *facts* — use retrieval
+for knowledge.
+
+**LoRA.** A weight matrix $W \in \mathbb{R}^{d\times k}$ normally gets a full update $\Delta W$ of the
+same size. LoRA assumes the useful update is **low-rank** and factors it as $\Delta W = BA$ with
+$B\in\mathbb{R}^{d\times r}$, $A\in\mathbb{R}^{r\times k}$, and rank $r \ll \min(d,k)$ (often 8–64).
+You freeze $W$ and train only $A, B$. At inference, the effective weight is $W + BA$ (adapters can be
+merged in or kept separate and swapped).
+
+**Quantization.** Store weights at lower precision — e.g. 4-bit instead of 16-bit — cutting memory ~4×
+with modest quality loss. It's used both for *inference* (fit a bigger model, run faster, [[s2-m3-l3]])
+and, in **QLoRA**, to hold the frozen base model in 4-bit while the small LoRA adapters train in higher
+precision.
+
+```mermaid
+flowchart LR
+  W["frozen W (d×k) — maybe 4-bit (QLoRA)"] --> ADD(("＋"))
+  A["train A (r×k)"] --> BA["B·A (low-rank ΔW)"]
+  B["train B (d×r)"] --> BA
+  BA --> ADD
+  ADD --> OUT["effective weight W + BA"]
+```
+
+## Mathematical foundations
+
+The whole payoff is a parameter count. A full update of $W\in\mathbb{R}^{d\times k}$ has $d\cdot k$
+trainable parameters. LoRA trains only
+$$ |A| + |B| = r\,k + d\,r = r\,(d+k) \quad\text{parameters}. $$
+The ratio of LoRA to full is
+$$ \frac{r(d+k)}{dk}. $$
+For a square $d=k=4096$ layer with $r=8$: full is $4096^2 \approx 16.8\text{M}$; LoRA is
+$8\cdot(4096+4096)=65{,}536$ — a **~256× reduction** in trainable parameters *for that layer*, with
+no change to inference-time shape. Across a whole model this turns "needs a cluster" into "needs one
+GPU," and the adapter files are megabytes instead of gigabytes.
+
+Why is low rank enough? Empirically, the *change* a task induces in a pretrained weight matrix tends to
+have low "intrinsic rank" — the model already represents most of what it needs, and adaptation nudges
+it within a small subspace. (You met rank and subspaces informally via embeddings and attention
+projections in [[s1-m1-l3]] and [[math-l1]].)
+
+## Hands-on implementation
+
+No training — compute the parameter savings LoRA buys, which is the number that justifies the whole
+technique. This builds the intuition before you run a real job with the linked tools.
+
+<CodeTutorial
+  title="LoRA parameter-count arithmetic (NumPy)"
+  exerciseId="lora-params"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+
+def lora_savings(d, k, r):
+    full = d * k
+    lora = r * (d + k)
+    # TODO: return (full, lora, reduction_factor = full / lora)
+    raise NotImplementedError
+
+# Also verify shapes: B(d×r) @ A(r×k) reconstructs a (d×k) update.
+d, k, r = 4096, 4096, 8
+print(lora_savings(d, k, r))
+B = np.zeros((d, r)); A = np.zeros((r, k))
+print("ΔW shape:", (B @ A).shape)`}
+  solution={`import numpy as np
+
+def lora_savings(d, k, r):
+    full = d * k
+    lora = r * (d + k)
+    return full, lora, full / lora
+
+d, k, r = 4096, 4096, 8
+full, lora, factor = lora_savings(d, k, r)
+print(f"full update params:  {full:,}")
+print(f"LoRA params (r={r}):  {lora:,}")
+print(f"reduction factor:    {factor:.0f}x")
+
+# ΔW = B @ A has the SAME shape as W, so inference is unchanged.
+B = np.zeros((d, r)); A = np.zeros((r, k))
+print("ΔW shape:", (B @ A).shape)   # (4096, 4096)`}
+  expectedOutput={`full update params:  16,777,216
+LoRA params (r=8):  65,536
+reduction factor:    256x
+ΔW shape: (4096, 4096)`}
+>
+That 256× is the whole story: you train 65K parameters instead of 16.8M *for this layer*, yet the
+reconstructed update `B@A` has the full `(4096, 4096)` shape so nothing downstream changes. Raise `r`
+and the ratio shrinks — `r` trades adapter capacity against efficiency.
+</CodeTutorial>
+
+## Real-world applications
+
+Fine-tuning (usually LoRA/QLoRA) is how teams specialize open-weight models ([[s2-m1-l1]]) for domain
+tasks, consistent formatting, or on-prem/private deployment. Serving stacks ([[s2-m3-l3]]) keep one
+base model in memory and hot-swap lightweight LoRA adapters per customer/task. Quantization is
+ubiquitous for fitting and accelerating inference. Preference optimization (RLHF/DPO, [[s11-m1-l1]])
+is a related but distinct fine-tuning family aimed at alignment rather than task adaptation.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="LoRA: Low-Rank Adaptation of Large Language Models" source="Hu et al., 2021 (arXiv)" url="https://arxiv.org/abs/2106.09685">
+    The LoRA paper — the low-rank update, where it's applied, and the empirical rank findings.
+  </Resource>
+  <Resource kind="paper" title="QLoRA: Efficient Finetuning of Quantized LLMs" source="Dettmers et al., 2023 (arXiv)" url="https://arxiv.org/abs/2305.14314">
+    4-bit base weights + LoRA adapters: how fine-tuning a large model fits on a single GPU.
+  </Resource>
+  <Resource kind="docs" title="Hugging Face PEFT" source="Hugging Face" url="https://huggingface.co/docs/peft">
+    The library to actually run LoRA/QLoRA fine-tuning — use this for the real, GPU-backed lab.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" hints={["What are prompting/few-shot/retrieval good for first?", "Does fine-tuning reliably add facts?"]} solution={"Fine-tune when there's a persistent need prompting can't meet: consistent output style/format, specialized domain behavior, cost/latency wins from a smaller specialized model, or behavior you don't want to re-specify in context every call. Try prompting, few-shot, and retrieval first. Fine-tuning teaches behavior/style, not facts — to inject or update knowledge, use retrieval (RAG), since fine-tuning is costly to re-do and prone to forgetting/hallucinating specific facts."}>
+State three situations where fine-tuning is the right tool, and explain why fine-tuning is a poor way
+to add factual knowledge.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Full = d·k; LoRA = r(d+k).", "Plug in and take the ratio."]} solution={"Full update = d·k = 2048·8192 = 16,777,216. LoRA = r(d+k) = 16·(2048+8192) = 16·10240 = 163,840. Reduction = 16,777,216 / 163,840 ≈ 102×. So LoRA trains ~0.98% as many parameters for this layer. Increasing r raises adapter capacity but lowers the reduction factor proportionally."}>
+For a layer with $d=2048$, $k=8192$ and LoRA rank $r=16$, compute the full vs. LoRA trainable
+parameter counts and the reduction factor.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m3-l2-quiz"
+  questions={[
+    {
+      prompt: "LoRA reduces trainable parameters by:",
+      options: [
+        "Deleting most layers of the model",
+        "Freezing W and training a low-rank factorized update ΔW = BA with rank r ≪ min(d,k)",
+        "Quantizing the gradients to 1-bit",
+        "Only training the embedding table",
+      ],
+      answer: 1,
+      explanation: "LoRA trains small A, B adapters (r(d+k) params) instead of the full d·k update, freezing the base weights.",
+    },
+    {
+      prompt: "What does the 'Q' in QLoRA add?",
+      options: [
+        "Query caching",
+        "Quantization — holding the frozen base weights in low precision (e.g. 4-bit) to save memory",
+        "A quadratic learning-rate schedule",
+        "Quantum computing",
+      ],
+      answer: 1,
+      explanation: "QLoRA stores the base model in 4-bit so a large model fits on a single GPU while LoRA adapters train.",
+    },
+    {
+      prompt: "Fine-tuning is the WRONG tool primarily for:",
+      options: [
+        "Enforcing a consistent output format",
+        "Injecting and keeping up-to-date factual knowledge (use retrieval instead)",
+        "Specializing a small model for a narrow task",
+        "Baking in a domain writing style",
+      ],
+      answer: 1,
+      explanation: "Fine-tuning teaches behavior/style; facts change and are better served by retrieval (RAG).",
+    },
+  ]}
+/>

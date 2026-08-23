@@ -1,0 +1,224 @@
+## Intuitive explanation
+
+In Stage 1 you learned what's *inside* a language model. Now you treat it as a **component you call**
+— like a database or an HTTP service — and build software around it. The mental shift: the LLM is a
+stateless function. You send it the entire conversation each time; it returns the next chunk of text.
+It remembers nothing between calls. Every bit of "memory" an app seems to have is *you* re-sending
+context.
+
+There are two broad ways to get a model: **call a hosted API** (a provider runs the model; you send
+text, pay per token) or **run an open-weight model yourself** (you download weights and host
+inference). Most applications start with hosted APIs because they're the fastest path to a capable
+model; you reach for self-hosting when you need control, privacy, or cost at scale.
+
+## Technical deep dive
+
+**The request lifecycle.** A chat completion request carries: the **model id**, a list of **messages**
+(each with a `role` — system / user / assistant — and content), and generation parameters
+(`max_tokens`, sampling settings — [[s2-m1-l2]]). The provider tokenizes your messages ([[s1-m3-l4]]),
+runs the forward pass to produce next-token logits, samples tokens until it hits a stop condition
+(end-of-turn, `max_tokens`, or a stop sequence), and returns the generated text plus **usage**
+(input/output token counts, which determine cost).
+
+**Statelessness and the context window.** Because the API is stateless, a multi-turn chat works by
+re-sending the whole history every turn. That history must fit in the model's **context window**
+([[s1-m3-l4]]) — the maximum tokens it can attend over. Managing what goes in that window is a whole
+discipline ([[s2-m3-l1]]).
+
+```mermaid
+flowchart LR
+  A["your app: messages + params"] --> B["provider API"]
+  B --> C["tokenize → forward pass → sample"]
+  C --> D["response: text + usage (tokens)"]
+  D --> A
+  A -.->|"re-send full history next turn"| B
+```
+
+### Open-weight vs. closed-weight
+
+| | **Closed-weight (hosted API)** | **Open-weight (self-host or hosted)** |
+|---|---|---|
+| Examples | Claude (Anthropic), GPT (OpenAI), Gemini (Google) | Llama (Meta), Mistral, Qwen, DeepSeek |
+| You get | An endpoint + token billing | The actual weights to run anywhere |
+| Pros | Top capability, zero ops, instant start | Control, privacy, no per-token fee, fine-tuning ([[s2-m3-l2]]) |
+| Cons | Per-token cost, vendor dependence, data leaves your box | You own GPUs, scaling, and inference optimization ([[s2-m3-l3]]) |
+
+"Open-weight" means the parameters are published — not necessarily that training data or a full open-
+source license is. You can also *rent* open-weight models through inference providers, getting the
+model choice without owning hardware.
+
+### Model selection
+
+Pick along three axes: **capability** (can it do the task reliably?), **cost** (price per input/output
+token), and **latency** (time-to-first-token and tokens/second). Providers offer tiers — a flagship
+model for hard reasoning, a mid tier for balance, and a small/fast model for simple high-volume calls.
+The engineering move is **routing** ([[s2-m3-l3]]): use the cheap model by default and escalate to the
+expensive one only when needed. Exact model names, context sizes, and prices change constantly —
+always check the provider's current docs rather than memorizing them.
+
+## Mathematical foundations
+
+Cost is linear in tokens and the single most important number to be able to estimate:
+$$ \text{cost} = n_{\text{in}} \cdot p_{\text{in}} + n_{\text{out}} \cdot p_{\text{out}}, $$
+where $n$ are token counts and $p$ are per-token prices (output is usually several times pricier than
+input). Two consequences drive real system design: (1) **long system prompts and chat history are paid
+on every turn** — an unmanaged conversation's cost grows quadratically as history accumulates and is
+re-sent; (2) caching repeated prefixes ([[s2-m3-l3]]) can cut input cost dramatically. Latency has a
+similar structure — roughly a fixed prefill cost proportional to input length plus a per-output-token
+generation cost — which is why trimming output length often matters more than trimming input.
+
+## Hands-on implementation
+
+A provider-agnostic client wrapper with a **mock** backend, so you can build and test LLM apps with
+**no API key and no cost**. Swap `MockLLM` for a real provider SDK later without changing your app code.
+
+<CodeTutorial
+  title="A provider-agnostic LLM client (mock backend)"
+  exerciseId="llm-client"
+  language="python"
+  setup={`# No dependencies needed for the mock. For a real backend later:
+#   pip install anthropic   # or: openai, etc.`}
+  starter={`from dataclasses import dataclass
+
+@dataclass
+class Usage:
+    input_tokens: int
+    output_tokens: int
+
+class MockLLM:
+    """Deterministic stand-in for a chat API. No network, no key, no cost."""
+    def complete(self, messages, max_tokens=256):
+        # TODO: return (text, Usage). Approximate tokens as words * 1.3.
+        raise NotImplementedError
+
+def ask(client, system, user):
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": user}]
+    return client.complete(messages)
+
+if __name__ == "__main__":
+    text, usage = ask(MockLLM(), "You are terse.", "Summarize RAG in one line.")
+    print(text)
+    print(usage)`}
+  solution={`from dataclasses import dataclass
+
+@dataclass
+class Usage:
+    input_tokens: int
+    output_tokens: int
+
+def _count(messages):
+    words = sum(len(m["content"].split()) for m in messages)
+    return int(words * 1.3)   # rough tokens-per-word heuristic
+
+class MockLLM:
+    """Deterministic stand-in for a chat API. No network, no key, no cost."""
+    def complete(self, messages, max_tokens=256):
+        user = next((m["content"] for m in reversed(messages)
+                     if m["role"] == "user"), "")
+        reply = f"[mock reply] You asked: {user[:60]}"
+        return reply, Usage(input_tokens=_count(messages),
+                            output_tokens=_count([{"content": reply}]))
+
+def ask(client, system, user):
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": user}]
+    return client.complete(messages)
+
+# To use a real provider later, implement the same .complete() signature, e.g.:
+#   class AnthropicLLM:
+#       def __init__(self): import anthropic; self.c = anthropic.Anthropic()
+#       def complete(self, messages, max_tokens=256):
+#           sys = next((m["content"] for m in messages if m["role"]=="system"), "")
+#           chat = [m for m in messages if m["role"] != "system"]
+#           r = self.c.messages.create(model="claude-opus-4-8", max_tokens=max_tokens,
+#                                      system=sys, messages=chat)
+#           return r.content[0].text, Usage(r.usage.input_tokens, r.usage.output_tokens)
+
+if __name__ == "__main__":
+    text, usage = ask(MockLLM(), "You are terse.", "Summarize RAG in one line.")
+    print(text)
+    print(usage)`}
+  expectedOutput={`[mock reply] You asked: Summarize RAG in one line.
+Usage(input_tokens=11, output_tokens=9)`}
+>
+The point is the **interface**, not the mock's answer: your whole application talks to `.complete()`
+and tracks `Usage`. Everything in Stage 2 builds on this seam, so you can develop offline and plug in
+any provider by implementing the same method.
+</CodeTutorial>
+
+## Real-world applications
+
+Every agent you build calls an LLM through exactly this kind of seam. Production systems add retries,
+timeouts, usage logging, and model routing around it ([[s2-m3-l3]], [[s6-m1-l2]]). Keeping the provider
+behind an interface also lets you evaluate multiple models on the same task ([[s9-m1-l1]]) and swap
+them without touching business logic.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Anthropic API documentation" source="Anthropic" url="https://docs.anthropic.com/">
+    The Messages API reference — request shape, roles, usage, and current model lineup. The canonical
+    source for Claude specifics (always prefer live docs over memorized model names/prices).
+  </Resource>
+  <Resource kind="docs" title="OpenAI API documentation" source="OpenAI" url="https://platform.openai.com/docs/">
+    The other major hosted-API surface; compare request/response shapes to see what's conventional vs
+    provider-specific.
+  </Resource>
+  <Resource kind="blog" title="Patterns for Building LLM-based Systems & Products" source="Eugene Yan" url="https://eugeneyan.com/writing/llm-patterns/">
+    A broad, practical map of the LLM-application design space — a great orientation for all of Stage 2.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["What does the server remember between calls?", "How does a chat 'remember' earlier turns?"]} solution={"The API is stateless: the server retains nothing between calls. A multi-turn chat works because the client re-sends the entire message history on every request, so the model re-reads the whole conversation each time. This is why history must fit in the context window and why long conversations get progressively more expensive (you pay for the re-sent history every turn)."}>
+Explain why LLM chat APIs are described as stateless, and what that implies for how a chat application
+maintains conversation memory and cost.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Three axes: capability, cost, latency.", "What's cheap to try first?"]} solution={"Route by difficulty: default to a small/fast/cheap model and escalate to a flagship model only for inputs it can't handle reliably (detected by low confidence, a verifier, or task type). This optimizes the cost/capability/latency trade-off — most requests are easy and served cheaply, while hard ones still get top capability. Always verify current model names/prices in provider docs rather than hard-coding assumptions."}>
+You must serve a high-volume classification task plus occasional hard reasoning queries on a budget.
+Describe a model-selection strategy and justify it along capability, cost, and latency.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "Why must you re-send the full conversation history on every API call?",
+      options: [
+        "To re-train the model each turn",
+        "Because the API is stateless — the server keeps no memory between requests",
+        "To reset the random seed",
+        "Because tokens are free",
+      ],
+      answer: 1,
+      explanation: "The model is a stateless function; any 'memory' is the client re-sending prior turns within the context window.",
+    },
+    {
+      prompt: "'Open-weight' most precisely means:",
+      options: [
+        "The training data and a full open-source license are always provided",
+        "The model parameters are published, so you can run the model yourself",
+        "The model is always free to use",
+        "The model has no context-window limit",
+      ],
+      answer: 1,
+      explanation: "Open-weight = published parameters; licensing and data openness vary. You can self-host or rent inference.",
+    },
+    {
+      prompt: "In the cost formula, which usually dominates and deserves the most attention?",
+      options: [
+        "Output tokens, since output is typically priced several times higher than input",
+        "The model id string length",
+        "The number of stop sequences",
+        "The temperature value",
+      ],
+      answer: 0,
+      explanation: "Output tokens are usually the pricier term; re-sent history also inflates input cost over long chats.",
+    },
+  ]}
+/>

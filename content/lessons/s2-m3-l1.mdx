@@ -1,0 +1,197 @@
+## Intuitive explanation
+
+The context window is the model's entire working memory for a request — everything it can "see":
+system prompt, conversation history, retrieved documents, tool results. **Context engineering** is the
+discipline of deciding *what goes in that window and in what order*, under a fixed token budget. It's
+the highest-leverage skill in LLM engineering: the same model, given a well-constructed context,
+massively outperforms the same model given a bloated or poorly-ordered one.
+
+The naive view is "bigger context windows solve this." They don't. More tokens cost more, add latency,
+and — counterintuitively — can *hurt* quality: models attend unevenly across long contexts, so stuffing
+everything in dilutes the signal. The goal is not *maximal* context; it's *minimal sufficient* context.
+
+## Technical deep dive
+
+**Token budgeting.** You have a fixed window (model-specific). Allocate it deliberately: reserve room
+for the output, keep the (cacheable) system prompt, then spend the rest on the *most relevant* history
+and retrieved material — not simply the most recent or the most.
+
+**Compression strategies**, in rough order of how much you'll reach for them:
+
+- **Trim**: drop the oldest turns once near the limit (cheap, lossy).
+- **Summarize**: replace a block of old turns with a model-generated summary ([[s5-m1-l2]]) — keeps the
+  gist at a fraction of the tokens.
+- **Retrieve on demand**: don't carry everything in context; store it and pull back only what the
+  current step needs (the core idea of RAG, [[s5-m3-l1]], and agent memory, [[s5-m1-l1]]).
+- **Structure and label**: delimit sections and put the most important material where the model attends
+  best.
+
+**Context rot / position effects ("lost in the middle").** Empirically, models use information at the
+**beginning and end** of a long context more reliably than material buried in the middle. So: put the
+task instruction and the most critical data near the edges, not the center; and prefer a short, sharp
+context over a long, padded one.
+
+```mermaid
+flowchart TB
+  B["token budget = window − reserved output"] --> S["system prompt (stable, cacheable)"]
+  B --> R["retrieved / relevant material (most important near edges)"]
+  B --> H["recent turns verbatim"]
+  B --> Z["older turns → summarized or dropped"]
+```
+
+<Callout variant="key" title="The mental model">
+Treat the context window like a small, expensive cache you curate by hand (or with retrieval), not a
+bucket you pour everything into. Relevance and position beat volume.
+</Callout>
+
+## Mathematical foundations
+
+Two forces make this quantitative. First, attention cost scales roughly **quadratically** with
+sequence length ($O(n^2)$ for the attention matrix, [[s1-m3-l2]]), so doubling context more than
+doubles the compute and latency of the prefill. Second, from [[s2-m2-l4]], re-sent history makes
+cumulative spend grow as $O(n^2)$ in turns. Both pressures point the same way: **keep $n$ small**.
+
+A simple budgeting rule. Let $W$ be the window, $o$ the reserved output tokens, $s$ the system-prompt
+tokens. The budget for history + retrieval is $B = W - o - s$. Greedily include items by a relevance
+score until you'd exceed $B$; summarize or drop the rest. This is a knapsack-flavored selection where
+"value" is relevance and "weight" is token count.
+
+## Hands-on implementation
+
+A context builder that enforces a token budget: always keep the system prompt, keep the most recent
+turns verbatim, and replace older turns with a summary — the exact logic agent backends use to stay
+within the window.
+
+<CodeTutorial
+  title="A token-budgeted context builder"
+  exerciseId="context-budget"
+  language="python"
+  setup={`# No dependencies. Tokens approximated as words for clarity.`}
+  starter={`def ntok(msg):
+    return len(msg["content"].split())   # stand-in for a real tokenizer
+
+def summarize(messages):
+    # Stand-in for an LLM summarization call (s5-m1-l2).
+    return {"role": "system", "content": "[summary of earlier turns]"}
+
+def build_context(system, history, budget, keep_recent=2):
+    # Keep system + the last keep_recent turns verbatim; summarize the rest.
+    # Then, if still over budget, drop oldest summarized/middle items.
+    # Return the final message list whose total ntok <= budget (best effort).
+    # TODO
+    raise NotImplementedError
+
+sys = {"role": "system", "content": "You are a helpful assistant."}
+history = [{"role": "user", "content": f"message number {i} with some words here"}
+           for i in range(1, 9)]
+ctx = build_context(sys, history, budget=40, keep_recent=2)
+for m in ctx: print(m["role"], "|", m["content"])
+print("total tokens:", sum(ntok(m) for m in ctx))`}
+  solution={`def ntok(msg):
+    return len(msg["content"].split())
+
+def summarize(messages):
+    return {"role": "system", "content": "[summary of earlier turns]"}
+
+def build_context(system, history, budget, keep_recent=2):
+    recent = history[-keep_recent:] if keep_recent else []
+    older = history[:-keep_recent] if keep_recent else history
+
+    ctx = [system]
+    if older:
+        ctx.append(summarize(older))   # compress old turns into one summary
+    ctx.extend(recent)
+
+    # If still over budget, drop from the middle (keep system + newest) until it fits.
+    def total(): return sum(ntok(m) for m in ctx)
+    i = 1  # never drop ctx[0] (system)
+    while total() > budget and len(ctx) > 1:
+        drop = min(i, len(ctx) - 1)    # bias toward dropping older/middle items
+        ctx.pop(drop)
+    return ctx
+
+sys = {"role": "system", "content": "You are a helpful assistant."}
+history = [{"role": "user", "content": f"message number {i} with some words here"}
+           for i in range(1, 9)]
+ctx = build_context(sys, history, budget=40, keep_recent=2)
+for m in ctx:
+    print(m["role"], "|", m["content"])
+print("total tokens:", sum(ntok(m) for m in ctx))`}
+  expectedOutput={`system | You are a helpful assistant.
+system | [summary of earlier turns]
+user | message number 7 with some words here
+user | message number 8 with some words here
+total tokens: 20`}
+>
+Eight turns collapse to: the system prompt, one summary standing in for turns 1–6, and the two most
+recent turns verbatim — comfortably under the 40-token budget. Swap `summarize` for a real LLM call and
+`ntok` for your provider's tokenizer and this is production context management.
+</CodeTutorial>
+
+## Real-world applications
+
+Context engineering is where agents live or die. Long-running agents ([[s4-m3-l2]], [[s10-m1-l1]])
+continuously curate their window; RAG systems ([[s5-m3-l1]]) *are* context engineering (retrieve the
+right chunks); memory systems ([[s5-m1-l2]]) decide what to keep, summarize, or forget. Providers also
+offer prompt caching and server-side compaction to help — but the architectural decisions are yours.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Lost in the Middle: How Language Models Use Long Contexts" source="Liu et al., 2023 (arXiv)" url="https://arxiv.org/abs/2307.03172">
+    The study documenting the beginning/end position bias — the empirical basis for where to place key
+    material.
+  </Resource>
+  <Resource kind="blog" title="Effective context engineering for AI agents" source="Anthropic" url="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents">
+    A practitioner's treatment of budgeting, compaction, and retrieval for agents. (Verify the live URL
+    if it moves.)
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Does more context always help?", "Where do models attend best?"]} solution={"No — a bigger window is not automatically better. More tokens cost more and add latency (attention is ~O(n²)), and quality can drop because models attend unevenly, using information at the beginning and end of long contexts more reliably than the middle ('lost in the middle'). The goal is minimal sufficient context: include only the most relevant material and place the most important instructions/data near the edges, not padding the window to its limit."}>
+Your teammate says "we moved to a model with a bigger context window, so we can stop trimming history."
+Explain why this reasoning is flawed on both cost and quality grounds.
+</Exercise>
+
+<Exercise kind="architecture" difficulty="hard" hints={["Reserve output; keep system; score by relevance.", "Summarize vs drop vs retrieve-on-demand.", "Where do critical items go?"]} solution={"Given window W, reserve output o and keep the (cached) system prompt s, leaving budget B = W−o−s. Score candidate items (turns, retrieved chunks) by relevance to the current query; greedily include highest-value items until B is exhausted (a knapsack-style selection). Keep the most recent turns verbatim, summarize older ones, and store the rest externally to retrieve on demand (RAG/memory). Place the task instruction and the most critical data near the start and end to counter the lost-in-the-middle effect. Re-evaluate the budget each turn."}>
+Design a context-assembly policy for an agent with a fixed window that must juggle a system prompt,
+long chat history, and retrieved documents. Specify how you allocate the budget and order the content.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m3-l1-quiz"
+  questions={[
+    {
+      prompt: "The 'lost in the middle' effect means:",
+      options: [
+        "Models forget the system prompt",
+        "Models use information at the beginning and end of a long context more reliably than material in the middle",
+        "Streaming drops middle tokens",
+        "The tokenizer truncates the center",
+      ],
+      answer: 1,
+      explanation: "Place the most critical instructions/data near the edges; don't bury them in the center of a long context.",
+    },
+    {
+      prompt: "The goal of context engineering is:",
+      options: [
+        "Maximal context — fill the window",
+        "Minimal sufficient context — the most relevant material, well ordered, under budget",
+        "Zero system prompt",
+        "Always use the largest model",
+      ],
+      answer: 1,
+      explanation: "Relevance and position beat volume; more tokens cost more, add latency, and can dilute signal.",
+    },
+    {
+      prompt: "Which technique replaces many old turns with far fewer tokens while keeping the gist?",
+      options: ["Raising temperature", "Summarization", "Increasing max_tokens", "Adding more tools"],
+      answer: 1,
+      explanation: "Summarizing old turns compresses history; trimming drops it, and retrieval pulls detail back on demand.",
+    },
+  ]}
+/>

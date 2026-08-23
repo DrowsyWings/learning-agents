@@ -1,0 +1,205 @@
+## Intuitive explanation
+
+If your program is going to *act* on an LLM's output — store it, branch on it, pass it to another
+function — you need it in a **machine-readable shape**, not free prose. "The sentiment is positive and
+I'd rate confidence around 80%" is useless to code; `{"sentiment": "positive", "confidence": 0.8}` is
+exactly what you want. **Structured outputs** are the techniques for making a model emit valid,
+parseable data that conforms to a schema you define.
+
+There are two levels of guarantee. The weak version is "ask nicely and validate" — prompt for JSON,
+then parse and check it, repairing or retrying on failure. The strong version is **constrained
+decoding / schema-enforced outputs**, where the provider restricts token sampling so the output *must*
+match your schema. When your provider offers the strong version, use it; either way, **validate**.
+
+## Technical deep dive
+
+**Define the contract with JSON Schema.** You describe the expected object: field names, types,
+whether each is required, allowed enum values. This serves two jobs — it's documentation the model
+reads (often passed directly to the API), and it's the specification you validate responses against.
+
+**Constrained decoding.** At each step the decoder normally samples from all tokens ([[s1-m3-l4]]).
+Under schema enforcement, the provider masks out any token that would make the partial output
+invalid for the schema (a grammar/state-machine over the JSON structure). The result is guaranteed
+well-formed and schema-valid — no stray prose, no missing braces. This removes an entire class of
+parsing failures.
+
+**When you only have "ask and validate":** prompt explicitly for JSON (and *only* JSON), set low
+temperature ([[s2-m1-l2]]), parse, validate, and on failure either **repair** (common fixes: strip
+markdown code fences, extract the first `{...}` block) or **retry** feeding the validation error back
+to the model. Always validate even when using constrained decoding, because the *values* can still be
+semantically wrong (a valid-typed but nonsensical date).
+
+```mermaid
+flowchart LR
+  S["JSON Schema (the contract)"] --> P["prompt the model"]
+  P --> R["raw output"]
+  R --> V{"parse + validate"}
+  V -->|valid| OK["typed object → your code"]
+  V -->|invalid| F["repair or retry with the error"]
+  F --> P
+```
+
+## Mathematical foundations
+
+Constrained decoding is a mask applied to the next-token distribution. Let $p$ be the model's softmax
+over the vocabulary and let $A \subseteq V$ be the set of tokens allowed by the schema grammar given
+the output so far. Sampling draws from the renormalized masked distribution:
+$$ \tilde{p}_i = \frac{p_i \,\mathbf{1}[i \in A]}{\sum_{j\in A} p_j}. $$
+Tokens that would violate the grammar get probability 0; the rest are renormalized to sum to 1. This
+is the same softmax-masking trick you used for causal attention ([[s1-m3-l2]] exercise) and top-k
+sampling ([[s1-m3-l4]]) — a reusable idea: *zero out disallowed options, renormalize.*
+
+## Hands-on implementation
+
+Define a schema, then validate (and lightly repair) model output against it — the "ask and validate"
+pattern you need whenever strict enforcement isn't available.
+
+<CodeTutorial
+  title="Validate & repair JSON output against a schema"
+  exerciseId="structured-output"
+  language="python"
+  setup={`pip install jsonschema   # optional — the solution hand-rolls the check`}
+  starter={`import json
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sentiment": {"type": "string", "enum": ["positive", "negative", "neutral"]},
+        "confidence": {"type": "number"},
+    },
+    "required": ["sentiment", "confidence"],
+    "additionalProperties": False,
+}
+
+def extract_json(text):
+    # Models often wrap JSON in prose. Recover the first {...} block with
+    # plain string slicing (no regex needed): from the first '{' to the last '}'.
+    # TODO: return the parsed dict
+    raise NotImplementedError
+
+def validate(obj):
+    # TODO: check required keys, enum membership, types, no extra keys.
+    # Return (ok, error).
+    raise NotImplementedError
+
+raw = 'Here is the result: {"sentiment": "positive", "confidence": 0.8} Hope that helps!'
+obj = extract_json(raw)
+print(obj, validate(obj))`}
+  solution={`import json
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sentiment": {"type": "string", "enum": ["positive", "negative", "neutral"]},
+        "confidence": {"type": "number"},
+    },
+    "required": ["sentiment", "confidence"],
+    "additionalProperties": False,
+}
+
+def extract_json(text):
+    start = text.index("{")          # first opening brace
+    end = text.rindex("}") + 1       # last closing brace
+    return json.loads(text[start:end])
+
+def validate(obj):
+    for key in SCHEMA["required"]:
+        if key not in obj:
+            return False, f"missing required key: {key}"
+    if obj["sentiment"] not in SCHEMA["properties"]["sentiment"]["enum"]:
+        return False, f"bad enum value: {obj['sentiment']}"
+    if not isinstance(obj["confidence"], (int, float)):
+        return False, "confidence must be a number"
+    extra = set(obj) - set(SCHEMA["properties"])
+    if extra:
+        return False, f"unexpected keys: {extra}"
+    return True, None
+
+raw = 'Here is the result: {"sentiment": "positive", "confidence": 0.8} Hope that helps!'
+obj = extract_json(raw)
+print(obj)
+print(validate(obj))
+# A retry loop would feed validate()'s error string back to the model on failure.`}
+  expectedOutput={`{'sentiment': 'positive', 'confidence': 0.8}
+(True, None)`}
+>
+`extract_json` recovers the object from surrounding prose with simple slicing (first `{` to last `}`);
+`validate` then enforces the contract. On failure you'd feed the returned error back into the prompt and
+retry — or, better, use your provider's schema-enforced output mode so the output is valid by
+construction. (For nested or messy output, a real JSON-aware parse beats slicing — here simplicity
+keeps the idea clear.)
+</CodeTutorial>
+
+## Real-world applications
+
+Structured outputs are the backbone of **tool calling** ([[s2-m2-l3]]) — a tool call *is* a
+schema-constrained object naming a function and its arguments. They're how agents return decisions
+your code can branch on ([[s3-m1-l2]]), how extraction pipelines produce database rows, and how
+evaluation harnesses get gradeable fields ([[s9-m1-l1]]). Any time an LLM output feeds another program,
+it should be schema-shaped and validated.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Structured outputs" source="Anthropic" url="https://docs.anthropic.com/en/docs/build-with-claude/structured-outputs">
+    How schema-enforced outputs and strict tool use work on a current provider. (Check the live path if
+    it moves.)
+  </Resource>
+  <Resource kind="repo" title="Pydantic" source="Pydantic (GitHub)" url="https://github.com/pydantic/pydantic">
+    The de-facto Python way to declare schemas as typed models and validate data — pairs perfectly with
+    LLM structured outputs and with Pydantic AI ([[s8-m2-l2]]).
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" hints={["One restricts token sampling; one checks after.", "Can values still be wrong under enforcement?"]} solution={"Constrained/schema-enforced decoding masks disallowed tokens during generation so the output is guaranteed well-formed and schema-valid — it eliminates parse/shape failures. 'Ask and validate' prompts for JSON then parses/validates/repairs afterward, so malformed output is possible and must be handled. Even with enforcement you should still validate values semantically (a valid-typed date can still be the wrong date), and because not every provider/model offers enforcement, the validate-and-retry path remains necessary."}>
+Contrast schema-enforced (constrained) decoding with the "ask and validate" approach. Why validate
+even when enforcement is available?
+</Exercise>
+
+<Exercise kind="coding" difficulty="hard" hints={["On failure, call the model again.", "Include validate()'s error message in the retry prompt.", "Cap the number of retries."]} solution={"Wrap the call in a loop: generate → extract_json → validate; if invalid, append a user message like 'Your previous output was invalid: <error>. Return ONLY valid JSON matching the schema.' and regenerate. Cap retries (e.g. 3) and raise/return a failure if still invalid. Keep temperature low. This 'reflexion-lite' repair loop is the same self-correction idea agents use more generally (s3-m2-l2)."}>
+Implement a `generate_valid(client, messages, max_retries=3)` loop that retries with the validation
+error fed back on each failure. Describe the stopping condition.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "What does constrained (schema-enforced) decoding do?",
+      options: [
+        "Fine-tunes the model on your schema",
+        "Masks out any next token that would make the partial output invalid for the schema, then renormalizes",
+        "Runs the model at temperature 1",
+        "Converts prose to JSON after generation only",
+      ],
+      answer: 1,
+      explanation: "It zeroes disallowed tokens via a grammar mask and renormalizes — the same mask-and-renormalize trick as causal attention/top-k.",
+    },
+    {
+      prompt: "Why validate output even when schema enforcement guarantees valid JSON?",
+      options: [
+        "Enforcement is slower",
+        "Values can still be semantically wrong (valid type/shape, incorrect content), and not all providers offer enforcement",
+        "Validation changes the model weights",
+        "You never need to validate in that case",
+      ],
+      answer: 1,
+      explanation: "Enforcement guarantees shape, not correctness of values; and the validate/retry path is still needed where enforcement isn't available.",
+    },
+    {
+      prompt: "A tool call, structurally, is:",
+      options: [
+        "A fine-tuning job",
+        "A schema-constrained object naming a function and its arguments",
+        "A streaming token",
+        "A system prompt",
+      ],
+      answer: 1,
+      explanation: "Tool calling is structured output applied to function invocation — the topic of the next lesson.",
+    },
+  ]}
+/>

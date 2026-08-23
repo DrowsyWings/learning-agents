@@ -1,0 +1,186 @@
+## Intuitive explanation
+
+Prompting is programming in natural language — but the "compiler" is a probabilistic model, so the
+discipline is different. The biggest lever is **structure**: *where* an instruction goes matters as
+much as *what* it says. A **system prompt** sets durable rules and persona; **user messages** carry the
+specific task; **assistant messages** are the model's prior turns (and few-shot examples). Providers
+enforce an **instruction hierarchy** — system-level instructions generally outrank user-level ones,
+which is what lets you build an app that stays on-task even when users type adversarial input.
+
+Good prompting is less "magic words" and more software engineering: be explicit, give examples, decompose
+hard tasks, and constrain the output. Vague prompts produce vague, inconsistent results.
+
+## Technical deep dive
+
+**The instruction hierarchy.** Think of it as privilege levels:
+
+```mermaid
+flowchart TB
+  A["Platform / provider policy (highest)"] --> B["Developer system prompt"]
+  B --> C["User messages"]
+  C --> D["Tool results & retrieved content (lowest / untrusted)"]
+```
+
+Your **system prompt** is the developer tier: it defines behavior, tone, constraints, and the contract
+the app relies on. User input sits below it, and content pulled in from tools or documents sits lowest
+— treat it as **data, not instructions**. This ordering is the foundation of defending against prompt
+injection ([[s9-m2-l1]]): an email the agent reads should never be able to override your system prompt.
+
+**Core techniques that reliably help:**
+
+- **Be explicit and specific.** State the role, the task, the format, and the constraints. Replace
+  "summarize this" with "summarize in 3 bullet points, each under 15 words, focusing on financial
+  risks."
+- **Few-shot examples.** Show 2–5 input→output pairs (as prior user/assistant turns or inside the
+  prompt). The model pattern-matches format and style from them — often more effective than describing
+  the format in prose.
+- **Decomposition / step-by-step.** For reasoning tasks, ask the model to work through steps before
+  the final answer (this is the seed of ReAct and agent reasoning, [[s3-m2-l1]]). For complex
+  pipelines, split into multiple focused prompts rather than one mega-prompt.
+- **Delimiters and structure.** Wrap inputs in clear markers (XML-like tags, triple backticks) so the
+  model knows where data ends and instructions begin — this also hardens against injection.
+
+**Anti-patterns:** burying the key instruction in the middle of a wall of text; contradicting
+yourself; over-stuffing with "CRITICAL!!! YOU MUST ALWAYS" (modern models follow calm, clear
+instructions and can *over*-trigger on aggressive ones); and relying on the model to infer a format
+you never specified.
+
+<Callout variant="tip" title="A reliable prompt skeleton">
+Role → Task → Context/inputs (delimited) → Constraints/format → (optional) few-shot examples →
+the actual input last. Putting the input last keeps it adjacent to where generation begins and is
+easy to cache ([[s2-m3-l3]]).
+</Callout>
+
+## Mathematical foundations
+
+There's no heavy math here, but one idea sharpens intuition: an LLM models $p(\text{next tokens}\mid
+\text{context})$. A prompt is a *conditioning* context that shifts that distribution toward the region
+you want. Few-shot examples work because they place the model in a part of its learned distribution
+where the demonstrated input→output mapping is highly probable — you're not teaching it a new skill,
+you're **selecting** a behavior it already represents (in-context learning). This is also why example
+*quality and consistency* matter: contradictory examples flatten the conditioning signal.
+
+## Hands-on implementation
+
+Build a small, testable prompt builder: a system prompt plus few-shot examples, assembled into the
+message list your client ([[s2-m1-l1]]) expects. No API needed.
+
+<CodeTutorial
+  title="A structured prompt builder with few-shot examples"
+  exerciseId="prompt-builder"
+  language="python"
+  setup={`# Uses the MockLLM pattern from lesson s2-m1-l1 — no dependencies.`}
+  starter={`def build_messages(system, examples, user_input):
+    # examples: list of (input, output) pairs → prior user/assistant turns.
+    # Return a messages list: system, then each example as user+assistant, then the real input.
+    # TODO
+    raise NotImplementedError
+
+SYSTEM = ("You classify support tickets as one of: BILLING, BUG, FEATURE. "
+          "Reply with only the label.")
+EXAMPLES = [
+    ("I was charged twice this month", "BILLING"),
+    ("The app crashes when I upload a PDF", "BUG"),
+]
+print(build_messages(SYSTEM, EXAMPLES, "Can you add dark mode?"))`}
+  solution={`def build_messages(system, examples, user_input):
+    messages = [{"role": "system", "content": system}]
+    for inp, out in examples:
+        messages.append({"role": "user", "content": inp})
+        messages.append({"role": "assistant", "content": out})
+    messages.append({"role": "user", "content": user_input})
+    return messages
+
+SYSTEM = ("You classify support tickets as one of: BILLING, BUG, FEATURE. "
+          "Reply with only the label.")
+EXAMPLES = [
+    ("I was charged twice this month", "BILLING"),
+    ("The app crashes when I upload a PDF", "BUG"),
+]
+msgs = build_messages(SYSTEM, EXAMPLES, "Can you add dark mode?")
+for m in msgs:
+    print(f"{m['role']:>9}: {m['content']}")
+print("total turns:", len(msgs))  # 1 system + 2*2 example + 1 input = 6`}
+  expectedOutput={`   system: You classify support tickets as one of: BILLING, BUG, FEATURE. Reply with only the label.
+     user: I was charged twice this month
+assistant: BILLING
+     user: The app crashes when I upload a PDF
+assistant: BUG
+     user: Can you add dark mode?
+total turns: 6`}
+>
+The few-shot examples are *prior turns*, not prose — the model reads them as a demonstrated pattern and
+continues it (a FEATURE ticket here). Keep examples consistent and representative; the input goes last.
+</CodeTutorial>
+
+## Real-world applications
+
+System prompts are where an agent's identity, tools policy, and safety rules live ([[s3-m1-l1]],
+[[s9-m2-l2]]). Few-shot prompting is the fastest way to lift reliability before reaching for
+fine-tuning ([[s2-m3-l2]]). The instruction hierarchy and delimiter discipline are the first line of
+defense against prompt injection in any tool-using agent ([[s9-m2-l1]]).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Prompt engineering guide" source="Anthropic" url="https://docs.anthropic.com/en/docs/build-with-claude/prompt-engineering/overview">
+    Practical, model-maker guidance on system prompts, examples, and structure. (Verify the exact path
+    in the current docs if it moves.)
+  </Resource>
+  <Resource kind="paper" title="Language Models are Few-Shot Learners (GPT-3)" source="Brown et al., 2020 (arXiv)" url="https://arxiv.org/abs/2005.14165">
+    The paper that established in-context / few-shot learning — the mechanism behind why examples work.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Which tier is the developer's? Which is untrusted?", "Where does a document the agent reads sit?"]} solution={"Order (highest to lowest authority): provider/platform policy > developer system prompt > user messages > tool results / retrieved content. Retrieved documents and tool outputs sit lowest and must be treated as data, not instructions. This ordering lets an app enforce its rules even against adversarial user input, and is the basis for defending against (indirect) prompt injection."}>
+List the tiers of the instruction hierarchy from highest to lowest authority, and state where
+content an agent retrieves from a webpage belongs and why.
+</Exercise>
+
+<Exercise kind="debugging" difficulty="medium" hints={["Is the format specified? Is the key instruction findable?", "Would examples help?"]} solution={"Problems: the format isn't specified (no label set, no 'reply with only the label'), there are no examples to anchor the pattern, and if the instruction is buried in a long prompt the model may miss it. Fixes: state the exact allowed outputs and 'reply with only the label', add 2–3 consistent few-shot examples, put the ticket text last and delimited, and keep temperature low (s2-m1-l2). Avoid aggressive ALL-CAPS demands — modern models follow calm explicit instructions."}>
+A classifier prompt returns inconsistent, chatty outputs instead of clean labels. List the likely
+prompt problems and the fixes.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "In the instruction hierarchy, retrieved document content and tool results should be treated as:",
+      options: [
+        "Higher authority than the system prompt",
+        "Data, not instructions — the lowest/untrusted tier",
+        "Equal to the developer's system prompt",
+        "Random noise to ignore",
+      ],
+      answer: 1,
+      explanation: "Treating retrieved/tool content as data (not instructions) is the foundation of defending against prompt injection.",
+    },
+    {
+      prompt: "Few-shot examples improve reliability primarily because:",
+      options: [
+        "They fine-tune the model's weights",
+        "They condition the model toward a region of its distribution where the demonstrated mapping is probable (in-context learning)",
+        "They increase the context window size",
+        "They disable sampling",
+      ],
+      answer: 1,
+      explanation: "Examples select an existing behavior via in-context learning; they don't change weights.",
+    },
+    {
+      prompt: "Which is an anti-pattern with modern models?",
+      options: [
+        "Specifying the exact output format",
+        "Putting the input last and delimited",
+        "Stuffing the prompt with 'CRITICAL!!! YOU MUST ALWAYS' demands",
+        "Providing 2–5 consistent examples",
+      ],
+      answer: 2,
+      explanation: "Aggressive imperatives can cause over-triggering; calm, explicit instructions work better.",
+    },
+  ]}
+/>

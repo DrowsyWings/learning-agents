@@ -1,0 +1,169 @@
+## Intuitive explanation
+
+The same prompt can yield different answers each time you run it. That's not a bug — it's **sampling**
+([[s1-m3-l4]]). The model produces a probability distribution over the next token, and the decoder
+draws from it. The knobs you expose at the API — **temperature**, **top-p**, **top-k** — control how
+adventurous that draw is. This lesson is the *engineering* view: when to make the model deterministic
+(so you can test it), when to let it be creative, and why "deterministic" is never a hard guarantee.
+
+## Technical deep dive
+
+Recall the levers ([[s1-m3-l4]]): **temperature** $\tau$ sharpens ($\tau<1$) or flattens ($\tau>1$) the
+distribution; **top-k** restricts sampling to the $k$ most likely tokens; **top-p (nucleus)** restricts
+to the smallest set whose cumulative probability exceeds $p$. Setting $\tau=0$ (or very low) makes the
+decoder effectively **greedy** — always the argmax token — which is the closest you get to repeatable
+output.
+
+But **determinism is best-effort, not guaranteed**. Even at temperature 0, outputs can vary across
+runs because of: floating-point non-associativity on parallel hardware (GPU reductions sum in
+different orders), batching effects (your request batched with others), model or infrastructure
+updates on the provider side, and mixture-of-experts routing. Treat low temperature as "much more
+stable," not "bit-identical."
+
+<Callout variant="key" title="The practical rule">
+Use **low/zero temperature** for tasks with a correct answer: classification, extraction, routing,
+tool-argument generation, and anything you want to **test**. Use **higher temperature** for tasks
+where variety is the point: brainstorming, creative writing, generating diverse candidates to rank.
+</Callout>
+
+## Mathematical foundations
+
+Temperature rescales logits before softmax ([[s1-m3-l4]]): $p_i = \mathrm{softmax}(z/\tau)_i$. Two
+limits anchor your intuition:
+$$ \lim_{\tau\to 0^+} p = \text{one-hot at }\arg\max_i z_i \quad(\text{greedy}),\qquad \lim_{\tau\to\infty} p = \text{uniform}. $$
+A useful way to quantify "how random" a setting is: the **entropy** of the sampling distribution
+([[math-l4]]), $H(p) = -\sum_i p_i \log p_i$. Low temperature → low entropy → predictable; high
+temperature → high entropy → diverse. When you tune temperature you are really choosing a point on an
+entropy dial.
+
+## Hands-on implementation
+
+Show, with a tiny deterministic logits vector, how temperature reshapes the distribution and how
+seeding makes sampling repeatable — the exact mechanics behind the API's `temperature` and (where
+offered) `seed` parameters.
+
+<CodeTutorial
+  title="Temperature, entropy, and seeded reproducibility (NumPy)"
+  exerciseId="temp-determinism"
+  language="python"
+  setup={`pip install numpy`}
+  starter={`import numpy as np
+
+def softmax(z):
+    z = z - z.max(); e = np.exp(z); return e / e.sum()
+
+def entropy(p):
+    p = p[p > 0]
+    return float(-(p * np.log(p)).sum())
+
+logits = np.array([3.0, 2.0, 1.0, 0.5])
+
+# TODO: print the distribution and its entropy at tau = 0.2, 1.0, 5.0
+# TODO: show that sampling with a fixed seed is repeatable, different seed differs
+raise NotImplementedError`}
+  solution={`import numpy as np
+
+def softmax(z):
+    z = z - z.max(); e = np.exp(z); return e / e.sum()
+
+def entropy(p):
+    p = p[p > 0]
+    return float(-(p * np.log(p)).sum())
+
+logits = np.array([3.0, 2.0, 1.0, 0.5])
+
+for tau in (0.2, 1.0, 5.0):
+    p = softmax(logits / tau)
+    print(f"tau={tau:<4} probs={np.round(p,3)}  entropy={entropy(p):.3f}")
+
+# Seeded sampling is repeatable: the same seed yields the same draws.
+p = softmax(logits / 1.0)
+a = np.random.default_rng(42).choice(len(p), size=8, p=p)
+b = np.random.default_rng(42).choice(len(p), size=8, p=p)
+print("same seed identical:", np.array_equal(a, b))`}
+  expectedOutput={`tau=0.2  probs=[0.993 0.007 0.    0.   ]  entropy=0.040
+tau=1.0  probs=[0.631 0.232 0.085 0.052]  entropy=0.993
+tau=5.0  probs=[0.323 0.264 0.217 0.196]  entropy=1.367
+same seed identical: True`}
+>
+Watch entropy climb as `tau` rises: `0.040 → 0.993 → 1.367` nats — a precise measure of "how random."
+The probability/entropy lines are deterministic, so you should match them exactly. Same-seed draws are
+identical (`True`); but real providers sum logits on parallel hardware, so even `tau=0` isn't
+bit-identical across runs — plan tests around that.
+</CodeTutorial>
+
+<Callout variant="warning" title="Testing non-deterministic systems">
+Don't assert exact string equality against LLM output in tests — it's flaky by nature. Assert
+*properties* instead: valid JSON, a field within a range, a required substring, or a semantic check
+via an LLM-as-judge ([[s9-m1-l1]]). Pin temperature low to reduce variance, but design tests to
+tolerate the residual.
+</Callout>
+
+## Real-world applications
+
+Tool-calling and structured-output pipelines ([[s2-m2-l2]], [[s2-m2-l3]]) run at low temperature so
+arguments are stable and parseable. Agent reasoning loops often use low-to-moderate temperature to
+balance reliability with the ability to explore alternatives. Content and ideation features turn
+temperature up. Evaluation harnesses ([[s9-m1-l1]]) must account for run-to-run variance — it's a
+first-class design constraint, not an afterthought.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="The Curious Case of Neural Text Degeneration (nucleus sampling)" source="Holtzman et al., 2019 (arXiv)" url="https://arxiv.org/abs/1904.09751">
+    Why pure greedy/high-likelihood decoding degrades and how top-p fixes it — the empirical basis for
+    these knobs.
+  </Resource>
+  <Resource kind="docs" title="Anthropic API documentation" source="Anthropic" url="https://docs.anthropic.com/">
+    Check which sampling parameters the current models accept — some newer models constrain or remove
+    certain sampling knobs, so verify against live docs.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Does the answer have a 'correct' value?", "Do you want variety or stability?"]} solution={"Low/zero temperature for extraction, classification, routing, and tool-argument generation — anything with a correct answer or that you need to test reliably. Higher temperature for brainstorming, creative writing, or generating diverse candidates to later rank. The rule: minimize randomness when there's a right answer; increase it when variety is the goal."}>
+For each task, pick low or high temperature and justify: (a) extracting a date from an email,
+(b) generating five distinct marketing taglines, (c) deciding which tool an agent should call.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Think GPU floating-point and batching.", "What should your tests assert instead of equality?"]} solution={"Even at temperature 0, outputs can vary because parallel-hardware floating-point reductions aren't associative (sum order differs), requests get batched differently, MoE routing varies, and providers update models/infra. So 'deterministic' means much more stable, not bit-identical. Tests should assert properties (valid schema, value ranges, required content, or a semantic judge) rather than exact-string equality, and pin temperature low to reduce — not eliminate — variance."}>
+Your colleague sets temperature 0 and asserts exact-string equality in a test; it fails intermittently.
+Explain why, and propose a robust testing approach.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "As temperature → 0, decoding approaches:",
+      options: ["Uniform random sampling", "Greedy (argmax) selection", "Top-p with p=1", "Higher entropy"],
+      answer: 1,
+      explanation: "Dividing logits by a tiny τ makes the largest logit dominate softmax → argmax (greedy), the lowest-entropy regime.",
+    },
+    {
+      prompt: "Why is temperature 0 not a hard determinism guarantee in production?",
+      options: [
+        "Because the tokenizer is random",
+        "Floating-point non-associativity on parallel hardware, batching, MoE routing, and provider updates can change outputs",
+        "Because the context window changes each call",
+        "It actually is bit-identical always",
+      ],
+      answer: 1,
+      explanation: "Hardware/infra effects mean identical requests can still differ slightly; treat low temperature as 'much more stable.'",
+    },
+    {
+      prompt: "A robust test for LLM output asserts:",
+      options: [
+        "Exact string equality",
+        "Properties like valid schema, value ranges, required content, or a semantic judge",
+        "That temperature equals 1.0",
+        "That the output is empty",
+      ],
+      answer: 1,
+      explanation: "Property-based and semantic assertions tolerate the inherent run-to-run variance of sampling.",
+    },
+  ]}
+/>

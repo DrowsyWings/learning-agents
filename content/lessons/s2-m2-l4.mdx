@@ -1,0 +1,208 @@
+## Intuitive explanation
+
+Two practical concerns finish the LLM-app toolkit. **Streaming**: instead of waiting for the whole
+answer, you receive tokens as they're generated, so the user sees text appear immediately — essential
+for perceived speed on long outputs. **Conversation management**: because the API is stateless
+([[s2-m1-l1]]), *you* own the chat history — appending each turn, persisting it so a conversation
+survives a restart, and keeping it inside the context window.
+
+## Technical deep dive
+
+**Streaming.** The provider sends the response as a sequence of events (typically Server-Sent Events).
+You consume incremental **deltas** and append them to a growing buffer. Beyond UX, streaming avoids
+request **timeouts** on long generations — the connection stays active as tokens flow. You handle
+events like "content delta" (append text), and a terminal event carrying the stop reason and token
+usage. Tool calls can also stream (arguments arrive incrementally), which matters for responsive
+agents.
+
+**Conversation state.** A conversation is an ordered list of role-tagged messages that you:
+
+1. **Append to** each turn (user message in, assistant message out, plus any tool-result messages).
+2. **Persist** (to a DB or file) keyed by a conversation id, so it survives process restarts — the
+   foundation of durable agent state ([[s10-m1-l1]]).
+3. **Trim/compress** when it approaches the context window — drop or summarize old turns
+   ([[s2-m3-l1]], [[s5-m1-l2]]).
+
+```mermaid
+flowchart LR
+  subgraph turn["each turn"]
+    IN["append user msg"] --> CALL["call model (stream)"]
+    CALL --> OUT["append assistant msg"]
+  end
+  OUT --> P["persist by conversation_id"]
+  P -->|"resume later"| IN
+  OUT -.->|"near context limit"| T["trim / summarize old turns"]
+```
+
+<Callout variant="warning" title="Append the whole assistant turn, not just the text">
+When the assistant turn contains tool calls (or provider-specific structured blocks), persist the
+*entire* turn, not just its visible text. Dropping the structured parts breaks the next request's
+continuity — the model loses track of what it was doing.
+</Callout>
+
+## Mathematical foundations
+
+The cost/latency structure from [[s2-m1-l1]] is why conversation management is an *engineering*
+problem, not just bookkeeping. If a conversation has turns of sizes $t_1, t_2, \ldots$ and you re-send
+the full history each turn, the cumulative input tokens processed after $n$ turns is
+$$ \sum_{k=1}^{n} \sum_{i=1}^{k} t_i \;=\; \sum_{i=1}^{n}(n-i+1)\,t_i, $$
+which grows **quadratically** in the number of turns for roughly constant turn sizes. That quadratic
+is exactly why trimming/summarization ([[s2-m3-l1]]) isn't optional for long-lived chats and agents —
+it's the difference between linear and quadratic spend.
+
+## Hands-on implementation
+
+A `Conversation` manager that appends turns, consumes a (mock) token stream, persists to JSON, and
+reloads — the durable-state pattern every agent backend reuses.
+
+<CodeTutorial
+  title="Streaming consumption + a persistable conversation"
+  exerciseId="conversation"
+  language="python"
+  setup={`# No dependencies — a generator mocks the token stream.`}
+  starter={`import json
+
+def mock_stream(text):
+    """Yield the reply one token (word) at a time, like an SSE delta stream."""
+    for word in text.split():
+        yield word + " "
+
+class Conversation:
+    def __init__(self, system=""):
+        self.messages = []
+        if system:
+            self.messages.append({"role": "system", "content": system})
+
+    def add_user(self, text):
+        self.messages.append({"role": "user", "content": text})
+
+    def stream_assistant(self, token_iter):
+        # TODO: consume the stream, print tokens as they arrive, accumulate the
+        # full text, append it as an assistant message, and return it.
+        raise NotImplementedError
+
+    def to_json(self):   # persist
+        return json.dumps(self.messages)
+
+    @classmethod
+    def from_json(cls, blob):   # resume
+        c = cls(); c.messages = json.loads(blob); return c
+
+conv = Conversation(system="You are concise.")
+conv.add_user("Define RAG.")
+conv.stream_assistant(mock_stream("Retrieval Augmented Generation grounds answers in retrieved text."))
+saved = conv.to_json()
+resumed = Conversation.from_json(saved)
+print("\\nturns after resume:", len(resumed.messages))`}
+  solution={`import json
+
+def mock_stream(text):
+    for word in text.split():
+        yield word + " "
+
+class Conversation:
+    def __init__(self, system=""):
+        self.messages = []
+        if system:
+            self.messages.append({"role": "system", "content": system})
+
+    def add_user(self, text):
+        self.messages.append({"role": "user", "content": text})
+
+    def stream_assistant(self, token_iter):
+        buffer = []
+        for token in token_iter:
+            print(token, end="", flush=True)   # render immediately (UX)
+            buffer.append(token)
+        full = "".join(buffer).strip()
+        self.messages.append({"role": "assistant", "content": full})
+        return full
+
+    def to_json(self):
+        return json.dumps(self.messages)
+
+    @classmethod
+    def from_json(cls, blob):
+        c = cls()
+        c.messages = json.loads(blob)
+        return c
+
+conv = Conversation(system="You are concise.")
+conv.add_user("Define RAG.")
+conv.stream_assistant(mock_stream("Retrieval Augmented Generation grounds answers in retrieved text."))
+saved = conv.to_json()                 # persist to DB/file
+resumed = Conversation.from_json(saved)  # later: reload and continue
+print("\\nturns after resume:", len(resumed.messages))   # system + user + assistant = 3`}
+  expectedOutput={`Retrieval Augmented Generation grounds answers in retrieved text.
+turns after resume: 3`}
+>
+The stream prints tokens as they arrive (instant feedback) while accumulating the full text to store.
+`to_json`/`from_json` are the whole durability story: a conversation survives a restart because you
+own and persist the history — the API never did.
+</CodeTutorial>
+
+## Real-world applications
+
+This is the backbone of any chat UI and the state model for agent backends ([[s10-m1-l1]]), where
+conversations are checkpointed so a long-running agent can resume after a crash. Streaming is standard
+for user-facing assistants and for showing an agent's progress live. Trimming/summarization connects
+directly to context engineering ([[s2-m3-l1]]) and memory systems ([[s5-m1-l2]]).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Streaming messages" source="Anthropic" url="https://docs.anthropic.com/en/docs/build-with-claude/streaming">
+    The event types in a streamed response and how to consume them with the SDK (vs. raw SSE).
+  </Resource>
+  <Resource kind="docs" title="Server-Sent Events (SSE)" source="MDN Web Docs" url="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events">
+    The underlying browser/web standard most streaming APIs use — worth understanding once.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Perceived speed is one reason; what else about long requests?", "What breaks if you persist only the visible text of a tool-calling turn?"]} solution={"Two benefits of streaming: (1) users see output immediately (better perceived latency), and (2) the live connection avoids request timeouts on long generations. If you persist only the visible text of an assistant turn that contained tool calls, you lose the structured tool-use blocks, so on the next request the model can't see what it called or why — breaking multi-step continuity. Persist the entire assistant turn."}>
+Give two reasons to stream responses, and explain why you must persist the *entire* assistant turn
+(not just its text) when the turn includes tool calls.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Each turn re-sends all prior turns.", "Sum the sizes across turns."]} solution={"If you re-send the full history every turn and turns are roughly size t, then turn k processes ~k·t input tokens, so after n turns the total is t·(1+2+...+n) = t·n(n+1)/2 = O(n²). Cost and latency therefore grow quadratically with conversation length, which is why you must trim or summarize old turns (s2-m3-l1) to keep long-lived chats/agents affordable — turning O(n²) back toward O(n)."}>
+Show that re-sending full history each turn makes cumulative input tokens grow as $O(n^2)$ in the
+number of turns, and state the mitigation.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m2-l4-quiz"
+  questions={[
+    {
+      prompt: "Besides better perceived latency, streaming helps because:",
+      options: [
+        "It trains the model online",
+        "The active connection avoids request timeouts on long generations",
+        "It removes the need for a context window",
+        "It makes outputs deterministic",
+      ],
+      answer: 1,
+      explanation: "Streaming keeps the connection alive as tokens flow, preventing timeouts on long outputs.",
+    },
+    {
+      prompt: "Who is responsible for maintaining conversation history across turns?",
+      options: [
+        "The provider stores it automatically",
+        "Your application — it appends, persists, and trims the message list",
+        "The tokenizer",
+        "No one; it's not needed",
+      ],
+      answer: 1,
+      explanation: "The API is stateless; durable memory is your app persisting and re-sending the history.",
+    },
+    {
+      prompt: "Re-sending full history every turn makes cumulative token processing grow:",
+      options: ["Constant", "Linearly", "Quadratically in the number of turns", "Logarithmically"],
+      answer: 2,
+      explanation: "Each turn re-sends all prior turns → sum is ~n(n+1)/2 = O(n²), motivating trimming/summarization.",
+    },
+  ]}
+/>

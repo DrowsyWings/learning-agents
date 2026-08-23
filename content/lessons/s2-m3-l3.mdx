@@ -1,0 +1,202 @@
+## Intuitive explanation
+
+A working LLM feature isn't done until it's **measured and economical**. Three intertwined concerns:
+**evaluation** (is it actually good? — you can't improve what you don't measure), **cost** (tokens add
+up fast at scale), and **latency** (users feel every second). The key engineering move that serves all
+three is **model routing**: don't send every request to your most powerful (expensive, slow) model —
+send easy requests to a cheap/fast model and escalate only the hard ones. Paired with **caching** and
+disciplined **evaluation**, routing is how you ship something that's good *and* affordable.
+
+## Technical deep dive
+
+**Evaluation.** Build a small labeled dataset of representative inputs with known-good outputs (or
+graded criteria). Run your system over it and score. Two families of scoring:
+
+- **Deterministic / programmatic**: exact match, schema validity, numeric tolerance, substring
+  presence. Cheap, reliable — use wherever the task has a checkable answer.
+- **LLM-as-a-judge**: a model grades open-ended outputs against a rubric. Flexible but needs
+  calibration and has its own cost/variance ([[s9-m1-l1]] goes deep). Account for sampling variance
+  ([[s2-m1-l2]]) in both.
+
+Treat eval as a **regression gate**: before changing a prompt, model, or router, re-run the suite and
+compare. "It seems better" is not a metric.
+
+**Routing.** Classify each request's difficulty, then pick a model:
+
+- Heuristic routing: by task type, input length, or keywords.
+- Confidence/escalation: run the cheap model; if its answer fails a check (low confidence, invalid
+  schema, a verifier rejects it), escalate to the strong model.
+- Cascades: cheap → mid → flagship, stopping as soon as the output passes.
+
+```mermaid
+flowchart TB
+  Q["request"] --> J{"difficulty / confidence"}
+  J -->|easy| C["cheap, fast model"]
+  J -->|hard| S["strong model"]
+  C --> V{"passes check?"}
+  V -->|yes| OUT["answer"]
+  V -->|no, escalate| S
+  S --> OUT
+```
+
+**Cost & latency levers.** Prompt caching (reuse a stable prefix's compute across requests — big win
+for long shared system prompts, [[s2-m3-l1]]); shrinking output length (output tokens dominate cost
+and generation time); batching offline work; streaming for perceived latency ([[s2-m2-l4]]); and
+smaller/quantized models ([[s2-m3-l2]]) where quality allows.
+
+## Mathematical foundations
+
+**Routing economics.** Let a fraction $f$ of requests be routed to the cheap model at per-request cost
+$c_{\text{cheap}}$ and the rest to the strong model at $c_{\text{strong}}$. With an escalation
+strategy, some cheap attempts fail and are *also* sent to the strong model (escalation rate $e$).
+Expected cost per request:
+$$ \mathbb{E}[c] = c_{\text{cheap}} + e\cdot c_{\text{strong}} \quad(\text{cheap-first cascade}), $$
+versus $c_{\text{strong}}$ for always-strong. The cascade wins whenever
+$c_{\text{cheap}} + e\cdot c_{\text{strong}} < c_{\text{strong}}$, i.e. when the escalation rate
+$e < 1 - c_{\text{cheap}}/c_{\text{strong}}$. The lower your cheap model's price and the rarer
+escalation, the bigger the saving — and your **evaluation** is what tells you the *quality cost* of
+that escalation rate, so you can tune the trade-off honestly.
+
+## Hands-on implementation
+
+A cheap-first router with escalation, plus a tiny evaluation harness that reports accuracy *and* total
+cost — the exact loop you use to justify a routing decision with numbers.
+
+<CodeTutorial
+  title="A routing cascade with an eval + cost harness"
+  exerciseId="router-eval"
+  language="python"
+  setup={`# No dependencies — mock models with fixed accuracy/cost.`}
+  starter={`# Mock models: (predict(x) -> (label, confident), cost_per_call)
+def cheap(x):
+    # Good on short inputs; unsure (not confident) on long ones.
+    label = "SHORT" if len(x) <= 10 else "LONG"
+    confident = len(x) <= 10 or len(x) >= 20
+    return label, confident
+def strong(x):
+    return ("SHORT" if len(x) <= 10 else "LONG"), True   # always confident/correct here
+
+COST = {"cheap": 1, "strong": 10}
+
+def route(x):
+    # Cheap-first cascade: try cheap; if not confident, escalate to strong.
+    # Return (label, cost_units). TODO
+    raise NotImplementedError
+
+def evaluate(dataset):
+    # dataset: list of (input, gold_label). Return (accuracy, total_cost).
+    # TODO
+    raise NotImplementedError
+
+data = [("hi", "SHORT"), ("hello", "SHORT"),
+        ("a medium length input", "LONG"),            # len 22 -> cheap confident
+        ("twelve chars", "LONG")]                     # len 12 -> cheap UNSURE -> escalate
+print(evaluate(data))`}
+  solution={`def cheap(x):
+    label = "SHORT" if len(x) <= 10 else "LONG"
+    confident = len(x) <= 10 or len(x) >= 20
+    return label, confident
+def strong(x):
+    return ("SHORT" if len(x) <= 10 else "LONG"), True
+
+COST = {"cheap": 1, "strong": 10}
+
+def route(x):
+    label, confident = cheap(x)
+    cost = COST["cheap"]
+    if not confident:                 # escalate only when cheap is unsure
+        label, _ = strong(x)
+        cost += COST["strong"]
+    return label, cost
+
+def evaluate(dataset):
+    correct = 0
+    total_cost = 0
+    for x, gold in dataset:
+        label, cost = route(x)
+        correct += (label == gold)
+        total_cost += cost
+    return correct / len(dataset), total_cost
+
+data = [("hi", "SHORT"), ("hello", "SHORT"),
+        ("a medium length input", "LONG"),   # len 22 -> cheap confident, correct
+        ("twelve chars", "LONG")]            # len 12 -> cheap unsure -> escalate
+acc, cost = evaluate(data)
+print(f"accuracy: {acc:.2f}")
+print(f"total cost: {cost} units")
+# Compare: always-strong would cost 4 * 10 = 40 units for the same 1.00 accuracy.`}
+  expectedOutput={`accuracy: 1.00
+total cost: 14 units`}
+>
+Three requests clear the cheap model (3 units); one is escalated (1 + 10 units) — total 14 vs. 40 for
+always-strong, at the same accuracy. That ratio *is* the business case, and the eval harness is what
+lets you prove it instead of guessing.
+</CodeTutorial>
+
+## Real-world applications
+
+Routing and caching are standard in production LLM systems and are the cost backbone of agents, which
+make many model calls per task ([[s10-m2-l2]]). Evaluation harnesses are mandatory for agents, where
+non-determinism and multi-step execution make "does it work?" genuinely hard — Stage 9 ([[s9-m1-l1]])
+builds a full agent-evaluation framework on the foundation here. Every serious team gates prompt/model
+changes behind an eval suite the way software teams gate on tests.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="Your AI Product Needs Evals" source="Hamel Husain" url="https://hamel.dev/blog/posts/evals/">
+    A widely-cited, practical argument for building evaluation into LLM products from day one.
+  </Resource>
+  <Resource kind="docs" title="Prompt caching" source="Anthropic" url="https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching">
+    How caching a stable prefix cuts input cost and latency — the mechanics behind one of the biggest
+    cost levers.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="medium" required={true} hints={["Expected cost = c_cheap + e·c_strong.", "Set it below c_strong and solve for e."]} solution={"A cheap-first cascade costs c_cheap + e·c_strong per request (you always pay the cheap call, plus the strong call on the escalated fraction e). It beats always-strong (cost c_strong) when c_cheap + e·c_strong < c_strong, i.e. e < 1 − c_cheap/c_strong. With c_cheap=1, c_strong=10: e < 1 − 0.1 = 0.9, so any escalation rate below 90% saves money. Lower cheap price and rarer escalation widen the saving; evaluation tells you the quality cost of the chosen escalation rate."}>
+Derive the condition on escalation rate $e$ under which a cheap-first cascade is cheaper than always
+using the strong model, and evaluate it for $c_{\text{cheap}}=1$, $c_{\text{strong}}=10$.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Which has a checkable answer?", "Which needs a rubric and calibration?"]} solution={"Use deterministic/programmatic scoring (exact match, schema validity, numeric tolerance, substring checks) whenever the task has a checkable correct answer — it's cheap, fast, and reliable. Use LLM-as-a-judge for open-ended outputs (summaries, explanations, tone) where no single correct string exists and you grade against a rubric; it's flexible but needs calibration and has its own cost and variance. Prefer deterministic checks where possible and reserve judges for genuinely open-ended quality."}>
+When should you use deterministic scoring versus LLM-as-a-judge in an evaluation harness? Give the
+trade-offs.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s2-m3-l3-quiz"
+  questions={[
+    {
+      prompt: "The core idea of model routing is:",
+      options: [
+        "Always use the largest model for quality",
+        "Send easy requests to a cheap/fast model and escalate only hard ones to the strong model",
+        "Randomly pick a model each call",
+        "Never cache anything",
+      ],
+      answer: 1,
+      explanation: "Routing/cascades match model power to request difficulty, cutting cost and latency at equal quality.",
+    },
+    {
+      prompt: "A cheap-first cascade beats always-strong when the escalation rate e satisfies:",
+      options: ["e > 1", "e < 1 − c_cheap/c_strong", "e = 0.5 always", "e > c_strong"],
+      answer: 1,
+      explanation: "Expected cost c_cheap + e·c_strong < c_strong ⟺ e < 1 − c_cheap/c_strong.",
+    },
+    {
+      prompt: "Why treat an evaluation suite as a regression gate?",
+      options: [
+        "To increase token usage",
+        "So prompt/model/router changes are compared on measured quality instead of 'it seems better'",
+        "To make outputs deterministic",
+        "Because evals replace the need for routing",
+      ],
+      answer: 1,
+      explanation: "Gating changes on a re-run eval turns subjective impressions into measured comparisons — essential as systems grow.",
+    },
+  ]}
+/>
