@@ -1,0 +1,222 @@
+## Intuitive explanation
+
+An LLM only knows what was in its training data — it can't cite your company's handbook, yesterday's
+news, or a private database, and when asked anyway it may **hallucinate** a confident wrong answer.
+**Retrieval-Augmented Generation (RAG)** fixes this by *looking things up first*: retrieve the relevant
+documents ([[s5-m2-l1]]), stuff them into the prompt as context, and ask the model to answer *grounded
+in that context*. It's open-book instead of closed-book.
+
+RAG is the single most-deployed LLM pattern in industry, because it solves the two biggest practical
+problems at once: it gives the model **current, private knowledge** without retraining, and it
+**reduces hallucination** by anchoring answers to retrievable sources you can cite and verify. The whole
+pipeline is just: chunk your documents, index them, retrieve top-k for each query, and generate from
+them. Simple to build, and the craft is in doing each step well.
+
+## Technical deep dive
+
+The RAG pipeline, end to end:
+
+1. **Chunk** — split documents into passages. Too large and retrieval is imprecise and wastes context;
+   too small and a chunk loses the context needed to be understood. Typical chunks are a few hundred
+   tokens, often with overlap so a fact split across a boundary survives.
+2. **Embed & index** — embed each chunk and store it in a vector index ([[s5-m2-l1]]), usually
+   hybrid + rerank ([[s5-m2-l2]]) for quality.
+3. **Retrieve** — embed the query, fetch the top-k most relevant chunks.
+4. **Augment** — build a prompt: the question + the retrieved chunks + an instruction to answer *only*
+   from the provided context and say "I don't know" otherwise.
+5. **Generate** — the model answers, ideally citing which chunks it used.
+
+```mermaid
+flowchart LR
+  DOC["documents"] --> CH["chunk"]
+  CH --> EM["embed + index"]
+  Q["question"] --> RET["retrieve top-k"]
+  EM --> RET
+  RET --> AUG["augment prompt:<br/>question + chunks + grounding instruction"]
+  AUG --> GEN["generate grounded answer"]
+```
+
+**Diagnosing failures — the key skill.** When a RAG answer is wrong, the cause is in one of two places,
+and they have opposite fixes:
+
+- **Retrieval failure** — the right chunk wasn't retrieved (bad chunking, weak embeddings, no hybrid
+  search). The model never had the information. Fix the *retrieval* side.
+- **Generation failure** — the right chunk *was* retrieved but the model ignored it, misread it, or
+  overrode it with its prior. Fix the *prompt/grounding* side.
+
+Always check "was the needed chunk in the retrieved context?" first — it tells you which half to fix.
+
+<Callout variant="key" title="Garbage retrieval, garbage answer">
+The generator can only be as good as the context it's handed. Most RAG quality problems are
+<em>retrieval</em> problems, not generation problems — invest in chunking, hybrid search, and reranking
+before blaming the model.
+</Callout>
+
+## Mathematical foundations
+
+RAG's benefit can be framed probabilistically. A closed-book model samples an answer from
+$P(a \mid q)$ — conditioned on the question and whatever is baked into its weights. RAG retrieves
+context $c$ and samples from $P(a \mid q, c)$. When the retrieved $c$ contains the answer, it sharply
+concentrates the distribution on the correct, grounded response — the model no longer has to *recall*
+the fact, only *read and reformat* it, which it does far more reliably. The original RAG paper framed
+this as marginalizing over retrieved documents, $P(a\mid q)=\sum_{c} P(c\mid q)\,P(a\mid q,c)$, but in
+practice we approximate the sum by the top-$k$ retrieved chunks. The practical corollary: answer
+quality is bounded by $P(\text{relevant } c \in \text{top-}k)$ — your **retrieval recall** — which is
+exactly why [[s5-m2-l2]] (hybrid + rerank) matters so much.
+
+## Hands-on implementation
+
+A complete minimal RAG pipeline: chunk-embed-retrieve-generate over a tiny knowledge base, with a mock
+embedder (bag-of-words) and a mock generator that answers strictly from the retrieved chunk. The query
+about vector search retrieves the right chunk and the answer is grounded in it.
+
+<CodeTutorial
+  title="A minimal end-to-end RAG pipeline"
+  exerciseId="rag-pipeline"
+  language="python"
+  setup={`# No dependencies — bag-of-words embeddings; the generator answers only from context.`}
+  starter={`import math
+VOCAB = ["agent", "memory", "vector", "search", "reward", "policy"]
+
+def embed(text):
+    words = text.lower().split()
+    return [float(words.count(w)) for w in VOCAB]
+
+def cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a)) or 1.0
+    nb = math.sqrt(sum(y * y for y in b)) or 1.0
+    return dot / (na * nb)
+
+chunks = [
+    "agent memory stores past interactions",
+    "vector search finds similar text by embedding",
+    "a policy maps states to actions for reward",
+]
+index = [(c, embed(c)) for c in chunks]
+
+def retrieve(query, k=1):
+    # TODO: embed query, score each indexed chunk by cosine, return the top-k chunk texts
+    raise NotImplementedError
+
+def generate(query, context):
+    # mock LLM grounded in retrieved context (no fabrication beyond it)
+    return "Based on the context: " + context[0]
+
+query = "how does vector search work?"
+ctx = retrieve(query, k=1)
+print("retrieved:", ctx[0])
+print("answer:", generate(query, ctx))`}
+  solution={`import math
+VOCAB = ["agent", "memory", "vector", "search", "reward", "policy"]
+
+def embed(text):
+    words = text.lower().split()
+    return [float(words.count(w)) for w in VOCAB]
+
+def cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a)) or 1.0
+    nb = math.sqrt(sum(y * y for y in b)) or 1.0
+    return dot / (na * nb)
+
+chunks = [
+    "agent memory stores past interactions",
+    "vector search finds similar text by embedding",
+    "a policy maps states to actions for reward",
+]
+index = [(c, embed(c)) for c in chunks]
+
+def retrieve(query, k=1):
+    q = embed(query)
+    scored = sorted(index, key=lambda ce: cosine(q, ce[1]), reverse=True)
+    return [c for c, _ in scored[:k]]
+
+def generate(query, context):
+    return "Based on the context: " + context[0]
+
+query = "how does vector search work?"
+ctx = retrieve(query, k=1)
+print("retrieved:", ctx[0])
+print("answer:", generate(query, ctx))`}
+  expectedOutput={`retrieved: vector search finds similar text by embedding
+answer: Based on the context: vector search finds similar text by embedding`}
+>
+The query "how does vector search work?" overlaps the vocabulary of the second chunk, so retrieval
+returns it, and the generator answers strictly from that chunk — grounded, not hallucinated. Swap
+`embed` for a real embedding model, `index` for a vector DB with hybrid search, and `generate` for an
+LLM told to cite its context, and the shape of a production RAG system is unchanged.
+</CodeTutorial>
+
+## Real-world applications
+
+RAG underlies "chat with your docs," customer-support assistants over a knowledge base, internal search
+copilots, and research tools — anywhere answers must reflect current or private information with
+citations. It's cheaper and faster to update than fine-tuning ([[s2-m3-l2]]): add a document to the
+index and it's instantly available, no retraining. RAG is also the backbone of agent semantic memory
+([[s5-m1-l1]]) — the agent "remembers" by retrieving. The next lesson ([[s5-m3-l2]]) lets the *agent*
+drive retrieval (decide what and when to search) instead of a fixed one-shot pipeline.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks" source="Lewis et al., 2020 (arXiv)" url="https://arxiv.org/abs/2005.11401">
+    The original RAG paper — retrieve relevant documents and condition generation on them.
+  </Resource>
+  <Resource kind="blog" title="Introducing Contextual Retrieval" source="Anthropic" url="https://www.anthropic.com/news/contextual-retrieval">
+    A practical, measured improvement to chunking/retrieval that directly raises RAG accuracy.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="debugging" difficulty="hard" required={true} hints={["Was the needed chunk in the retrieved context?", "Two causes, opposite fixes."]} solution={"When a RAG answer is wrong, first check whether the chunk containing the needed information was actually in the retrieved context. This splits the failure into two kinds with opposite fixes. (1) Retrieval failure — the right chunk was NOT retrieved (poor chunking, weak embeddings, no hybrid search / reranking, wrong k). The model never had the information, so no prompt change can help; fix the retrieval side: better chunking, hybrid search + reranking (s5-m2-l2), more/different candidates. (2) Generation failure — the right chunk WAS retrieved but the model ignored it, misread it, or overrode it with its parametric prior / hallucinated. Fix the generation side: strengthen the grounding instruction ('answer only from the context, say I don't know otherwise'), ask for citations, reduce distracting context, or use a stronger model. Checking retrieval first tells you which half of the system to fix, which is why it's the first diagnostic step."}>
+A RAG system gives a wrong answer. Describe the first diagnostic you run and the two distinct failure
+modes it distinguishes, with the fix for each.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Too big vs too small chunks.", "Why overlap?"]} solution={"Chunk size trades precision against completeness. Chunks that are too large make retrieval imprecise (a query matches a big passage mostly about other things), waste context-window budget, and dilute the signal the generator sees. Chunks that are too small lose the surrounding context a passage needs to be understood (a sentence pulled out of its paragraph can be ambiguous or meaningless), and a single fact may be split so neither half is independently retrievable. Typical chunks are a few hundred tokens. Overlap between adjacent chunks (repeating some tokens at the boundary) ensures that a fact or sentence straddling a boundary still appears intact in at least one chunk, so boundary splits don't make information unretrievable. Good chunking is one of the highest-leverage knobs in RAG because retrieval quality upper-bounds answer quality."}>
+Explain the trade-off in choosing chunk size for RAG (too large vs. too small) and why adjacent chunks
+often overlap.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s5-m3-l1-quiz"
+  questions={[
+    {
+      prompt: "RAG reduces hallucination primarily by:",
+      options: [
+        "Making the model larger",
+        "Retrieving relevant context and conditioning the answer on it (open-book), so the model reads rather than recalls",
+        "Lowering the temperature to 0",
+        "Fine-tuning on every question",
+      ],
+      answer: 1,
+      explanation: "P(a|q,c) with a relevant c concentrates on the grounded answer; the model reformats a fact instead of recalling it.",
+    },
+    {
+      prompt: "When a RAG answer is wrong, the first thing to check is:",
+      options: [
+        "The model's temperature",
+        "Whether the chunk with the needed information was actually in the retrieved context",
+        "The size of the embedding model",
+        "The GPU memory",
+      ],
+      answer: 1,
+      explanation: "It separates a retrieval failure (fix retrieval) from a generation failure (fix grounding) — opposite fixes.",
+    },
+    {
+      prompt: "A key advantage of RAG over fine-tuning for adding knowledge is:",
+      options: [
+        "It never needs embeddings",
+        "You can update knowledge instantly by adding a document to the index — no retraining",
+        "It eliminates the need for a prompt",
+        "It makes the model deterministic",
+      ],
+      answer: 1,
+      explanation: "RAG injects current/private knowledge at query time; fine-tuning teaches behavior, not easily-updated facts.",
+    },
+  ]}
+/>

@@ -1,0 +1,196 @@
+## Intuitive explanation
+
+Semantic memory ([[s5-m1-l1]]) and RAG ([[s5-m3-l1]]) both rest on one capability: *find the stored
+text that means the same thing as my query, even if it uses different words.* Keyword search can't do
+that — "car" won't match "automobile." **Embeddings** can. An embedding model maps text to a vector (a
+list of numbers) such that texts with similar *meaning* land near each other in the vector space. Once
+everything is a point in space, "find relevant text" becomes "find nearby points."
+
+You met embeddings as representations in [[s1-m1-l3]]. Here we use them operationally: embed your
+documents once, store the vectors, and at query time embed the query and retrieve its **nearest
+neighbors**. The two engineering questions are *how do you measure "near"* (the similarity metric) and
+*how do you find neighbors fast* when you have millions of vectors (approximate nearest-neighbor
+search). Both have crisp answers.
+
+## Technical deep dive
+
+**Similarity metrics.** Given query vector $q$ and document vector $d$:
+
+- **Cosine similarity** — the cosine of the angle between them; measures *direction*, ignoring
+  magnitude. The default for text embeddings, because meaning is encoded in direction and documents
+  vary in length.
+- **Dot product** — cosine times both magnitudes; equals cosine when vectors are normalized to unit
+  length (which many embedding models do, making the two identical).
+- **Euclidean (L2) distance** — straight-line distance; smaller is closer. Related to cosine for
+  normalized vectors.
+
+**Exact vs. approximate search.** Comparing the query to every stored vector (brute force) is $O(N)$
+per query — fine for thousands, hopeless for billions. **Approximate Nearest Neighbor (ANN)** indexes
+trade a tiny bit of recall for massive speed:
+
+- **HNSW** (Hierarchical Navigable Small World) — a layered graph you greedily traverse toward the
+  query; excellent recall/speed, the most common choice.
+- **IVF** (inverted file) — cluster vectors, search only the nearest few clusters.
+- **PQ** (product quantization) — compress vectors to cut memory, often combined with IVF.
+
+```mermaid
+flowchart LR
+  D["documents"] --> EM["embed once"]
+  EM --> IX["vector index (HNSW/IVF)"]
+  Q["query"] --> EMq["embed"]
+  EMq --> S["ANN search: top-k nearest"]
+  IX --> S
+  S --> R["relevant documents"]
+```
+
+**Vector databases** (FAISS, and hosted stores) bundle the index, metadata filtering, and persistence.
+The key trade-off everywhere: **recall vs. latency vs. memory** — a higher-recall index costs more time
+or RAM. You tune it to your scale and quality bar.
+
+<Callout variant="key" title="Normalize, then cosine">
+For text, normalize embeddings to unit length and use cosine similarity (equivalently, dot product).
+Magnitude usually reflects length/frequency artifacts, not meaning; comparing direction keeps a long
+document and a short one comparable when they say the same thing.
+</Callout>
+
+## Mathematical foundations
+
+Cosine similarity between vectors $q$ and $d$:
+$$ \cos(q,d) = \frac{q\cdot d}{\lVert q\rVert\,\lVert d\rVert} = \frac{\sum_i q_i d_i}{\sqrt{\sum_i q_i^2}\,\sqrt{\sum_i d_i^2}}. $$
+It ranges from $-1$ (opposite) through $0$ (orthogonal/unrelated) to $1$ (same direction). If both
+vectors are unit-normalized ($\lVert q\rVert=\lVert d\rVert=1$), the denominator is $1$ and cosine
+reduces to the plain dot product $q\cdot d$ — which is why normalized-embedding stores use dot product
+for speed. Brute-force search computes this for all $N$ documents in $O(Nd)$ time ($d$ = dimension);
+ANN indexes like HNSW cut the *query* cost to roughly $O(d\log N)$ by navigating a graph instead of
+scanning, at the price of occasionally missing a true neighbor (recall $<100\%$). That logarithmic
+scaling is what makes semantic search over billions of vectors feasible.
+
+## Hands-on implementation
+
+A tiny vector store: cosine similarity retrieval over hand-made embeddings (no embedding model needed
+to see the mechanism). The query about pets retrieves the two pet sentences, not the finance or car
+sentence — semantic retrieval in miniature.
+
+<CodeTutorial
+  title="A tiny cosine-similarity vector store"
+  exerciseId="vector-store"
+  language="python"
+  setup={`# No dependencies — hand-made 3-d embeddings stand in for a real embedding model.`}
+  starter={`import math
+
+docs = {
+    "cats are great pets":   [1.0, 0.1, 0.0],
+    "dogs are loyal pets":   [0.9, 0.2, 0.1],
+    "the stock market fell": [0.0, 0.1, 1.0],
+    "cars need fuel":        [0.1, 1.0, 0.2],
+}
+query = [1.0, 0.1, 0.05]   # a query embedding meaning roughly "good pets"
+
+def cosine(a, b):
+    # TODO: return dot(a,b) / (||a|| * ||b||)
+    raise NotImplementedError
+
+def search(query, docs, k=2):
+    # TODO: score every doc by cosine(query, vec), sort descending, return top-k (text, score)
+    raise NotImplementedError
+
+for text, score in search(query, docs):
+    print("%.3f  %s" % (score, text))`}
+  solution={`import math
+
+docs = {
+    "cats are great pets":   [1.0, 0.1, 0.0],
+    "dogs are loyal pets":   [0.9, 0.2, 0.1],
+    "the stock market fell": [0.0, 0.1, 1.0],
+    "cars need fuel":        [0.1, 1.0, 0.2],
+}
+query = [1.0, 0.1, 0.05]
+
+def cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb)
+
+def search(query, docs, k=2):
+    scored = [(text, cosine(query, vec)) for text, vec in docs.items()]
+    scored.sort(key=lambda t: t[1], reverse=True)
+    return scored[:k]
+
+for text, score in search(query, docs):
+    print("%.3f  %s" % (score, text))`}
+  expectedOutput={`0.999  cats are great pets
+0.991  dogs are loyal pets`}
+>
+The two pet sentences score ~0.99 (nearly the same direction as the query) while finance and cars score
+far lower — retrieval by meaning, not keywords. Replace the hand-made vectors with a real embedding
+model and `docs` with millions of rows behind an HNSW index, and this exact top-k cosine loop is what a
+vector database runs.
+</CodeTutorial>
+
+## Real-world applications
+
+Vector search powers semantic memory, RAG ([[s5-m3-l1]]), deduplication, recommendation, and
+clustering. Every "chat with your docs" product embeds and indexes a corpus, then retrieves top-k by
+cosine for each question. The recall/latency/memory trade-off is a real operational dial: a startup
+with 100k docs can brute-force; a search engine with billions needs HNSW/IVF+PQ and accepts
+slightly-imperfect recall for sub-100ms queries. Hybrid search and reranking ([[s5-m2-l2]]) layer on top
+to fix pure-vector retrieval's blind spots (exact terms, rare keywords).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Efficient and Robust ANN Search using Hierarchical Navigable Small World Graphs" source="Malkov & Yashunin, 2016 (arXiv)" url="https://arxiv.org/abs/1603.09320">
+    The HNSW algorithm behind most production vector indexes — the graph that gives ~log-time search.
+  </Resource>
+  <Resource kind="docs" title="Sentence-Transformers: Semantic Search" source="SBERT" url="https://www.sbert.net/examples/applications/semantic-search/README.html">
+    A practical, open-source guide to embedding text and doing cosine/ANN retrieval end to end.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="medium" required={true} hints={["cos = dot / (||q|| ||d||).", "What happens to the denominator when both are unit length?"]} solution={"Cosine similarity is cos(q,d) = (q·d)/(||q|| ||d||) = Σ q_i d_i / (sqrt(Σ q_i^2)·sqrt(Σ d_i^2)). It measures the cosine of the angle between the vectors — i.e. their direction — ignoring magnitude, and ranges from −1 (opposite) through 0 (orthogonal/unrelated) to 1 (same direction). It is preferred for text because meaning is encoded in direction while magnitude largely reflects length/frequency artifacts, so cosine keeps a long and a short document comparable when they express the same thing. When both vectors are unit-normalized (||q||=||d||=1), the denominator is 1 and cosine reduces exactly to the dot product q·d — which is why stores that normalize embeddings use the faster dot product."}>
+Write the cosine similarity formula, state its range and why it suits text, and show what it reduces to
+when the vectors are unit-normalized.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Brute force is O(Nd) per query.", "What does ANN trade away?"]} solution={"Brute-force (exact) search compares the query to every stored vector, costing O(Nd) per query (N documents, dimension d); it returns the true nearest neighbors but does not scale to very large N. Approximate Nearest Neighbor (ANN) indexes — HNSW (navigable small-world graph), IVF (cluster and search nearest clusters), PQ (compress vectors) — cut query cost to roughly O(d log N) by navigating a structure instead of scanning everything. The trade-off is recall: ANN occasionally misses a true neighbor (recall < 100%), and higher-recall settings cost more latency or memory. You accept slightly imperfect recall for order-of-magnitude speed/memory wins, choosing brute force when N is small (thousands) and ANN when N is large (millions to billions) and sub-100ms latency matters."}>
+Contrast brute-force and ANN search in cost and what ANN trades away. When would you use each?
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s5-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "Cosine similarity is preferred for text embeddings because it:",
+      options: [
+        "Is faster than every other metric",
+        "Measures direction (meaning) and ignores magnitude (length/frequency artifacts)",
+        "Only works for images",
+        "Requires no normalization ever",
+      ],
+      answer: 1,
+      explanation: "Meaning is in the direction; cosine keeps a long and a short doc comparable when they say the same thing.",
+    },
+    {
+      prompt: "Approximate Nearest Neighbor (ANN) indexes like HNSW primarily trade:",
+      options: [
+        "Accuracy of the embedding model for speed",
+        "A small amount of recall for large gains in query speed/memory (≈ O(d log N) vs O(Nd))",
+        "Cosine for Euclidean distance",
+        "Nothing — they are exact and free",
+      ],
+      answer: 1,
+      explanation: "ANN navigates a structure instead of scanning all N vectors, accepting <100% recall for log-time queries.",
+    },
+    {
+      prompt: "When embeddings are unit-normalized, cosine similarity equals:",
+      options: ["The Euclidean distance", "The plain dot product q·d", "Always 1", "The vector magnitude"],
+      answer: 1,
+      explanation: "With ||q||=||d||=1 the denominator is 1, so cosine reduces to the dot product — hence dot-product stores.",
+    },
+  ]}
+/>

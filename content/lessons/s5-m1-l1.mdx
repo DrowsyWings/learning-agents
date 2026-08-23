@@ -1,0 +1,194 @@
+## Intuitive explanation
+
+An agent with no memory starts every task from zero — it can't learn your preferences, recall what it
+tried five steps ago, or build on yesterday's work. We saw the minimal version of this in [[s3-m1-l2]]:
+the loop threads state back into each step. **Memory** is that idea grown up — a deliberate system for
+storing, organizing, and retrieving information across steps *and* across sessions.
+
+Cognitive science gives us a useful borrowed vocabulary. Humans don't have one memory; we have several
+with different jobs, and agents benefit from the same split. Lumping everything into "the context
+window" is the beginner mistake — it's expensive, it overflows, and it mixes fast-changing scratch work
+with durable facts. The skill is matching each kind of information to the right kind of memory, so the
+agent keeps what matters, retrieves it cheaply, and doesn't drown in its own history.
+
+## Technical deep dive
+
+Four memory types, mapped from cognition to agent engineering:
+
+- **Working memory** — the here-and-now: the current task, recent turns, intermediate results. This is
+  literally the **context window** ([[s2-m3-l1]]). Fast, small, volatile; cleared or compacted each
+  task.
+- **Episodic memory** — specific past experiences: "on 2026-01-03 the user asked X and I did Y." A log
+  of events, usually timestamped, often stored for later retrieval. The basis of learning from
+  experience ([[s3-m2-l2]] Reflexion).
+- **Semantic memory** — general facts and knowledge, decontextualized: "the user's company is in
+  Berlin," "Python lists are mutable." Often a knowledge base or a vector store ([[s5-m2-l1]]) queried
+  by meaning.
+- **Procedural memory** — learned *how-to*: skills, tool-use patterns, routines the agent can reuse
+  (a saved workflow, a successful plan template). Voyager's skill library ([[s4-m3-l2]]) is procedural
+  memory.
+
+```mermaid
+flowchart TB
+  IN["incoming information"] --> R{"what kind?"}
+  R -->|current task| W["working<br/>(context window)"]
+  R -->|an event that happened| E["episodic<br/>(timestamped log)"]
+  R -->|a durable fact| S["semantic<br/>(knowledge base / vectors)"]
+  R -->|a reusable skill| P["procedural<br/>(skill / workflow store)"]
+```
+
+**Storage vs. retrieval are two problems.** *Writing* memory asks: what's worth keeping, and in which
+store? *Reading* it asks: given the current need, what do I pull back into working memory? Both are
+governed by the context budget — working memory is tiny, so episodic/semantic/procedural stores live
+*outside* it and are retrieved on demand ([[s5-m3-l1]] RAG is exactly this for semantic memory).
+
+<Callout variant="key" title="Memory is retrieval, not storage">
+Storing everything is easy and useless. The hard, valuable part is retrieving the <em>right</em> few
+items into the limited working memory at the right moment. Design every memory system around the
+retrieval question first.
+</Callout>
+
+## Mathematical foundations
+
+There's no single equation here, but one constraint drives every design decision: the **working-memory
+budget**. If the context window holds $W$ tokens and the agent needs $r$ tokens reserved for reasoning
+and output, only $W-r$ tokens are available for recalled memory. With a store of $N$ items averaging
+$t$ tokens each, you can hold at most $\lfloor (W-r)/t \rfloor$ of them at once — almost always
+$\ll N$. So memory is fundamentally a **selection** problem: choose the top-$k$ items by relevance
+subject to $k\cdot t \le W-r$. This is the same knapsack-flavored budgeting as context engineering
+([[s2-m3-l1]]) and the direct motivation for the relevance scoring, consolidation, and decay of
+[[s5-m1-l2]] — you cannot keep everything in working memory, so you must rank and evict.
+
+## Hands-on implementation
+
+A memory router that classifies each incoming item into the right store — the first design decision in
+any memory system. The routing is a simple rule here; in a real agent an LLM or heuristics make the
+call, but the four-way structure is the point.
+
+<CodeTutorial
+  title="A four-type memory router"
+  exerciseId="memory-router"
+  language="python"
+  setup={`# No dependencies — classify items into the four memory stores.`}
+  starter={`stores = {"working": [], "episodic": [], "semantic": [], "procedural": []}
+
+def route(item):
+    # item: dict with a 'kind' and 'text'. Decide which store it belongs in.
+    # 'task' -> working; 'event' -> episodic; 'fact' -> semantic; 'skill' -> procedural
+    kind = item["kind"]
+    # TODO: map kind -> store name and append item['text'] to stores[store]
+    raise NotImplementedError
+
+items = [
+    {"kind": "task",  "text": "summarize this PDF"},
+    {"kind": "event", "text": "user asked for a refund on 2026-02-01"},
+    {"kind": "fact",  "text": "user's company HQ is in Berlin"},
+    {"kind": "skill", "text": "how to export a report to CSV"},
+]
+for it in items:
+    route(it)
+for name in ["working", "episodic", "semantic", "procedural"]:
+    print(name, "->", stores[name])`}
+  solution={`stores = {"working": [], "episodic": [], "semantic": [], "procedural": []}
+
+KIND_TO_STORE = {
+    "task": "working",
+    "event": "episodic",
+    "fact": "semantic",
+    "skill": "procedural",
+}
+
+def route(item):
+    store = KIND_TO_STORE[item["kind"]]
+    stores[store].append(item["text"])
+
+items = [
+    {"kind": "task",  "text": "summarize this PDF"},
+    {"kind": "event", "text": "user asked for a refund on 2026-02-01"},
+    {"kind": "fact",  "text": "user's company HQ is in Berlin"},
+    {"kind": "skill", "text": "how to export a report to CSV"},
+]
+for it in items:
+    route(it)
+for name in ["working", "episodic", "semantic", "procedural"]:
+    print(name, "->", stores[name])`}
+  expectedOutput={`working -> ['summarize this PDF']
+episodic -> ['user asked for a refund on 2026-02-01']
+semantic -> ["user's company HQ is in Berlin"]
+procedural -> ['how to export a report to CSV']`}
+>
+Each item lands in the store suited to its lifetime and use: the task is volatile working memory, the
+refund is a timestamped episode, the HQ is a durable fact, the CSV routine is a reusable skill. Only
+working memory sits in the context window; the other three live outside it and are retrieved on demand —
+which is exactly what [[s5-m2-l1]] and [[s5-m3-l1]] build.
+</CodeTutorial>
+
+## Real-world applications
+
+Assistant products separate short-term chat context (working) from a long-term user profile (semantic)
+and a history log (episodic); "memory" features in consumer chat apps are mostly semantic memory with a
+write/retrieve policy. Coding agents keep procedural memory as reusable snippets or learned project
+conventions. Frameworks ([[s8-m1-l1]]) expose memory classes along roughly these lines. Getting the
+taxonomy right up front prevents the classic failure of a single ever-growing context that is
+simultaneously too big (cost) and too forgetful (the right fact scrolled out).
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Cognitive Architectures for Language Agents (CoALA)" source="Sumers et al., 2023 (arXiv)" url="https://arxiv.org/abs/2309.02427">
+    A framework organizing agent memory into working/episodic/semantic/procedural — the conceptual map
+    for this lesson.
+  </Resource>
+  <Resource kind="blog" title="LLM Powered Autonomous Agents" source="Lilian Weng" url="https://lilianweng.github.io/posts/2023-06-23-agent/">
+    Connects human memory types to agent memory components and how they feed planning and action.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Lifetime and use differ per type.", "Which one is the context window?"]} solution={"The four types: Working memory is the current task's here-and-now — recent turns and intermediate results — and it IS the context window: fast, small, volatile. Episodic memory stores specific past experiences/events, usually timestamped (e.g. 'on this date the user asked X'), as a retrievable log — the basis for learning from experience. Semantic memory holds durable, decontextualized facts and general knowledge (e.g. 'the user's company is in Berlin'), typically a knowledge base or vector store queried by meaning. Procedural memory holds learned how-to: reusable skills, tool-use patterns, and workflow/plan templates. Only working memory lives inside the context window; the other three are stored externally and retrieved on demand, because the working-memory budget (W−r tokens) is far too small to hold everything, making memory fundamentally a selection/retrieval problem."}>
+Define the four memory types and state which one is the context window. Why do the other three live
+outside the context window?
+</Exercise>
+
+<Exercise kind="architecture" difficulty="medium" hints={["Map each item to a store by lifetime/use.", "Which belong outside the window?"]} solution={"Classify: (a) 'The user's timezone is CET' → semantic memory (a durable fact about the user), stored externally, retrieved when scheduling. (b) 'Three steps ago the API returned a 404' → working memory (current-task intermediate result), kept in the context window for the duration of this task. (c) 'The standard procedure to deploy is build → test → ship' → procedural memory (a reusable how-to/workflow), stored externally and recalled when the task matches. Only (b) stays in the context window; (a) and (c) live in external stores and are retrieved on demand, because they are durable and would waste the limited working-memory budget if always resident."}>
+Classify each into a memory type and say whether it belongs inside the context window: (a) the user's
+timezone is CET; (b) three steps ago the API returned a 404; (c) the standard deploy procedure is
+build → test → ship.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s5-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "Working memory in an agent corresponds to:",
+      options: [
+        "A vector database",
+        "The context window — the current task, recent turns, and intermediate results",
+        "A timestamped event log",
+        "A library of reusable skills",
+      ],
+      answer: 1,
+      explanation: "Working memory is the volatile here-and-now that lives in the context window; the other types live outside it.",
+    },
+    {
+      prompt: "A durable, decontextualized fact like 'the user's HQ is in Berlin' is best stored as:",
+      options: ["Working memory", "Semantic memory", "Procedural memory", "Nowhere — keep it in the prompt forever"],
+      answer: 1,
+      explanation: "General facts are semantic memory, typically a knowledge base / vector store queried by meaning.",
+    },
+    {
+      prompt: "The hard, valuable part of a memory system is:",
+      options: [
+        "Storing as much as possible",
+        "Retrieving the right few items into the limited working memory at the right moment",
+        "Using the largest context window",
+        "Never forgetting anything",
+      ],
+      answer: 1,
+      explanation: "Storage is easy; memory is fundamentally a retrieval/selection problem under the working-memory budget.",
+    },
+  ]}
+/>

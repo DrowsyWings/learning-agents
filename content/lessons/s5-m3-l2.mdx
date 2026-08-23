@@ -1,0 +1,219 @@
+## Intuitive explanation
+
+Basic RAG ([[s5-m3-l1]]) retrieves once, up front, from a fixed query, then generates. That's a
+*workflow* ([[s3-m1-l1]]) — and it struggles when a question needs several lookups, a reformulated
+query, or a decision about whether to retrieve at all. **Agentic RAG** turns retrieval into an *agent
+action*: the LLM decides *whether* to search, *what* to search for, reads the results, and searches
+again — a ReAct loop ([[s3-m2-l1]]) where one of the tools is "retrieve." The agent drives retrieval
+instead of a pipeline dictating it.
+
+**GraphRAG** attacks a different limitation. Vector RAG retrieves *isolated* chunks by similarity, so
+it's great for "find the passage about X" but weak at questions that require *connecting* information
+across many documents ("how are these three incidents related?"). GraphRAG first builds a **knowledge
+graph** — entities as nodes, relationships as edges — then retrieves over that structure, so it can
+traverse connections and summarize whole communities of related facts. Different tool for a different
+shape of question.
+
+## Technical deep dive
+
+**Agentic RAG patterns** (retrieval as a decision, not a fixed step):
+
+- **Query reformulation** — rewrite a vague user question into a sharper search query before
+  retrieving.
+- **Iterative / multi-hop retrieval** — retrieve, read, notice a gap, retrieve again with a refined
+  query; essential for questions whose answer requires chaining facts.
+- **Self-correction (Self-RAG / CRAG)** — the model critiques retrieved chunks for relevance
+  ([[s3-m2-l2]]), discards bad ones, and decides whether to retrieve more or answer. It can even skip
+  retrieval when it already knows.
+- **Routing** — choose *which* source/index to query (docs vs. code vs. web) per question
+  ([[s2-m3-l3]]).
+
+```mermaid
+flowchart TB
+  Q["question"] --> D{"need to retrieve?"}
+  D -->|no| ANS["answer directly"]
+  D -->|yes| RF["reformulate query"]
+  RF --> RET["retrieve"]
+  RET --> CR{"chunks relevant & sufficient?"}
+  CR -->|no| RF
+  CR -->|yes| ANS2["generate grounded answer"]
+```
+
+**GraphRAG** in three stages: (1) **extract** entities and relationships from the corpus with an LLM to
+build a graph; (2) **cluster** the graph into communities and pre-summarize each; (3) at query time,
+**retrieve by traversing** the graph and combining community summaries. This shines on *global*,
+sense-making questions ("what are the main themes across all these reports?") that no single chunk
+answers, at the cost of an expensive graph-construction step.
+
+**Evaluating advanced RAG.** More moving parts means you *must* measure. Separate **retrieval** metrics
+(did we fetch the right context? — recall, precision, hit-rate) from **generation** metrics
+(faithfulness to context, answer relevance). This retrieval/generation split — the same one from
+[[s5-m3-l1]] — is the backbone of a RAG eval harness ([[s9-m1-l1]]).
+
+<Callout variant="key" title="Match the method to the question shape">
+Pointed fact lookup → basic vector RAG. Multi-step or ambiguous questions → agentic RAG (let the agent
+iterate). Questions requiring connections across many documents → GraphRAG. Reaching for the fanciest
+option by default just adds cost and failure modes.
+</Callout>
+
+## Mathematical foundations
+
+Why **multi-hop** retrieval needs iteration: suppose answering requires two facts, $f_1$ and $f_2$,
+where $f_2$'s query can only be formed *after* reading $f_1$ (e.g. "the CEO of the company that
+acquired X"). A single retrieval conditions on the original query $q$ only, so the probability it
+surfaces both is roughly $P(f_1\mid q)\cdot P(f_2\mid q)$ — and $P(f_2\mid q)$ is small because the
+query doesn't yet mention the bridge entity. Iterative retrieval instead conditions the second search
+on the first result: $P(f_2\mid q, f_1)\gg P(f_2\mid q)$, because now the query *can* name the entity.
+So the achievable recall for a $k$-hop question is bounded by what a single query can express; agentic
+iteration is what breaks that bound. GraphRAG attacks the same problem structurally — the edge
+$f_1 \to f_2$ is *precomputed* in the graph, so traversal reaches $f_2$ without needing to express it
+as a query at all.
+
+## Hands-on implementation
+
+An agentic retrieval controller: a mock policy decides whether the retrieved context is sufficient and,
+if not, reformulates and retrieves again — the iterate-until-enough loop at the heart of agentic RAG.
+
+<CodeTutorial
+  title="An agentic (iterative) retrieval loop"
+  exerciseId="agentic-rag"
+  language="python"
+  setup={`# No dependencies — a mock retriever + a policy that iterates until context is sufficient.`}
+  starter={`# Mock corpus keyed by query term; returns a chunk or None.
+CORPUS = {
+    "acquirer": "Company X was acquired by Company Y.",
+    "ceo of y": "The CEO of Company Y is Dana Lee.",
+}
+
+def retrieve(query):
+    return CORPUS.get(query.lower())
+
+def sufficient(gathered):
+    # we need BOTH the acquirer and the CEO to answer
+    return len(gathered) >= 2
+
+def agentic_rag(question, max_hops=3):
+    gathered = []
+    # The agent's hop plan: first find the acquirer, then (using it) the CEO.
+    plan = ["acquirer", "ceo of y"]
+    # TODO: loop up to max_hops: pop the next query from plan, retrieve it,
+    #   append non-None results to gathered, stop when sufficient(gathered).
+    # Return (gathered, "answer" if sufficient else "insufficient").
+    raise NotImplementedError
+
+chunks, status = agentic_rag("Who is the CEO of the company that acquired X?")
+for c in chunks:
+    print("hop:", c)
+print("status:", status)`}
+  solution={`CORPUS = {
+    "acquirer": "Company X was acquired by Company Y.",
+    "ceo of y": "The CEO of Company Y is Dana Lee.",
+}
+
+def retrieve(query):
+    return CORPUS.get(query.lower())
+
+def sufficient(gathered):
+    return len(gathered) >= 2
+
+def agentic_rag(question, max_hops=3):
+    gathered = []
+    plan = ["acquirer", "ceo of y"]
+    for hop in range(max_hops):
+        if sufficient(gathered) or not plan:
+            break
+        result = retrieve(plan.pop(0))   # each hop's query refined from the last
+        if result:
+            gathered.append(result)
+    status = "answer" if sufficient(gathered) else "insufficient"
+    return gathered, status
+
+chunks, status = agentic_rag("Who is the CEO of the company that acquired X?")
+for c in chunks:
+    print("hop:", c)
+print("status:", status)`}
+  expectedOutput={`hop: Company X was acquired by Company Y.
+hop: The CEO of Company Y is Dana Lee.
+status: answer`}
+>
+The question needs two chained facts. Hop 1 retrieves the acquirer; only then can hop 2 ask about
+"Company Y" and retrieve its CEO. A single fixed retrieval on the original question would never surface
+the second fact — the iterate-and-refine loop is exactly what lets agentic RAG answer multi-hop
+questions, and the hop budget bounds the cost ([[s3-m3-l2]]).
+</CodeTutorial>
+
+## Real-world applications
+
+Agentic RAG powers research assistants and support bots that handle complex, multi-part questions by
+searching iteratively and routing across sources; "deep research" products are essentially agentic RAG
+over the web. GraphRAG is used for enterprise sense-making over large document collections —
+investigations, literature reviews, due diligence — where the value is in connections, not single
+passages. Both demand the retrieval/generation evaluation split to stay reliable as complexity grows
+([[s9-m1-l1]]). The judgment call that matters in practice: don't reach for agentic/graph machinery when
+basic RAG answers the question — complexity you don't need is cost and failure surface you didn't have
+to buy.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection" source="Asai et al., 2023 (arXiv)" url="https://arxiv.org/abs/2310.11511">
+    An agent that decides when to retrieve and critiques retrieved passages — the core of agentic RAG.
+  </Resource>
+  <Resource kind="paper" title="From Local to Global: A Graph RAG Approach to Query-Focused Summarization" source="Edge et al., 2024 (Microsoft, arXiv)" url="https://arxiv.org/abs/2404.16130">
+    The GraphRAG method: build an entity graph, summarize communities, and answer global sense-making
+    questions.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="hard" required={true} hints={["Second fact's query needs the first result.", "Compare P(f2|q) with P(f2|q,f1)."]} solution={"A multi-hop question needs facts f1 and f2 where f2's search query can only be formed after reading f1 (e.g. 'the CEO of the company that acquired X' — you must first learn the acquirer's name). A single retrieval conditions only on the original query q, so the chance it surfaces both is roughly P(f1|q)·P(f2|q), and P(f2|q) is small because q doesn't yet mention the bridge entity (Company Y) needed to retrieve f2. Iterative (agentic) retrieval conditions the second search on the first result: P(f2|q,f1) ≫ P(f2|q), because the refined query can now name the entity. So single-shot recall is bounded by what one query can express about a k-hop question; iterating breaks that bound. GraphRAG solves it structurally instead: the relationship f1→f2 is precomputed as a graph edge, so traversal reaches f2 without having to express it as a query at all."}>
+Explain mathematically why a single-shot retrieval struggles with a two-hop question, and how iterative
+retrieval and GraphRAG each overcome it.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Three question shapes, three methods.", "What's the cost of over-engineering?"]} solution={"Match method to question shape: (1) Basic vector RAG for pointed, single-fact lookups ('what does the handbook say about parental leave?') — one retrieval suffices and it's cheapest. (2) Agentic RAG for multi-step, ambiguous, or multi-hop questions that need query reformulation and iterate-read-retrieve loops ('who is the CEO of the company that acquired X?') — let the agent drive retrieval and self-correct. (3) GraphRAG for global, sense-making questions that require connecting information across many documents ('what are the main themes across all these incident reports?') — it builds an entity/relationship graph and summarizes communities. You shouldn't default to the fanciest option because agentic and graph approaches add latency, cost (graph construction is expensive), and new failure modes (bad reformulations, traversal errors); using them when basic RAG would answer the question just buys complexity and failure surface you didn't need."}>
+Give the question shape each of basic RAG, agentic RAG, and GraphRAG is best suited to, and explain why
+defaulting to the most complex option is a mistake.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s5-m3-l2-quiz"
+  questions={[
+    {
+      prompt: "Agentic RAG differs from basic RAG in that:",
+      options: [
+        "It never retrieves",
+        "The LLM decides whether/what/when to retrieve and can iterate, reformulate, and self-correct — retrieval as an agent action",
+        "It only uses keyword search",
+        "It requires a knowledge graph",
+      ],
+      answer: 1,
+      explanation: "Basic RAG retrieves once from a fixed query; agentic RAG makes retrieval a looped decision the agent drives.",
+    },
+    {
+      prompt: "GraphRAG is most advantageous for questions that:",
+      options: [
+        "Ask for a single fact in one passage",
+        "Require connecting information across many documents (global sense-making)",
+        "Need the lowest possible latency",
+        "Never involve entities",
+      ],
+      answer: 1,
+      explanation: "It builds an entity/relationship graph and summarizes communities, traversing connections no single chunk holds.",
+    },
+    {
+      prompt: "Why does a single-shot retrieval struggle on a two-hop question?",
+      options: [
+        "The embedding model is too large",
+        "The second fact's query can only be formed after reading the first, so one query conditioned on q can't express it",
+        "Temperature is too high",
+        "There are too few vocabulary words",
+      ],
+      answer: 1,
+      explanation: "P(f2|q,f1) ≫ P(f2|q): iterating (or a precomputed graph edge) is what reaches the bridge entity.",
+    },
+  ]}
+/>

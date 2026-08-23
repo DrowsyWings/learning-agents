@@ -1,0 +1,183 @@
+## Intuitive explanation
+
+Vector search ([[s5-m2-l1]]) is great at *meaning* but has a blind spot: exact terms. Search for the
+error code "ERR_4021" or the product "RTX 4090" and semantic similarity may drift to "similar-feeling"
+text while missing the document that contains the literal string. Old-fashioned **keyword search**
+(BM25) nails exact terms but misses paraphrases. The obvious move: **use both** and combine them. That's
+**hybrid search**, and it reliably beats either method alone because their strengths are complementary.
+
+After you've retrieved a candidate set (say top-50), there's a second lever: **reranking**. The initial
+retrieval optimized for speed over a huge corpus, so it's a coarse filter. A **reranker** — a slower,
+more accurate model that scores each (query, document) pair jointly — reorders those 50 candidates so
+the best handful rise to the top. Retrieve wide and cheap, then rerank narrow and precise: that
+two-stage pattern is how production retrieval hits both recall and precision.
+
+## Technical deep dive
+
+**BM25 (lexical).** A bag-of-words relevance score built on term frequency and inverse document
+frequency, with length normalization and saturation (more occurrences help, with diminishing returns).
+It's the strong classical baseline — fast, interpretable, and unbeatable at exact-term matching.
+
+**Fusing two rankings.** Vector scores and BM25 scores live on different scales, so you can't just add
+them. Two standard fixes:
+
+- **Score normalization** then weighted sum — normalize each to $[0,1]$ and combine. Sensitive to
+  outliers.
+- **Reciprocal Rank Fusion (RRF)** — ignore raw scores, use only *ranks*. A document's fused score is
+  $\sum_{\text{lists}} 1/(k+\text{rank})$. Robust, scale-free, and the common default.
+
+**Reranking (cross-encoder).** A bi-encoder (the embedding model) encodes query and document
+*separately*, so retrieval is fast but the comparison is shallow. A **cross-encoder** feeds the query
+and a candidate document *together* through a model, attending across both — far more accurate but too
+slow to run over the whole corpus. So you run it only on the retrieved candidates.
+
+```mermaid
+flowchart TB
+  Q["query"] --> BM["BM25 (lexical)"]
+  Q --> VEC["vector search (semantic)"]
+  BM --> F["fuse rankings (RRF)"]
+  VEC --> F
+  F --> CAND["top-N candidates"]
+  CAND --> RR["cross-encoder reranker (query+doc together)"]
+  RR --> TOPK["final top-k"]
+```
+
+<Callout variant="key" title="Retrieve wide, rerank narrow">
+Stage 1 (hybrid retrieval) optimizes recall: cast a wide, cheap net so the right document is
+<em>somewhere</em> in the top-N. Stage 2 (reranking) optimizes precision: spend an expensive, accurate
+model only on those N to pull the best to the very top. Neither stage alone gives you both.
+</Callout>
+
+## Mathematical foundations
+
+**Reciprocal Rank Fusion.** For a document $d$ appearing at rank $r_\ell(d)$ in each result list
+$\ell$ (rank $1$ = best), the fused score is
+$$ \text{RRF}(d) = \sum_{\ell} \frac{1}{k + r_\ell(d)}, $$
+with a constant $k$ (commonly $60$) that damps the influence of the very top ranks and makes the score
+robust. Because it uses ranks, not raw scores, RRF needs no normalization and is immune to the two
+retrievers' incompatible scales. A document ranked highly in *both* lists accumulates two large
+reciprocals and wins; one that's top in a single list still scores well but less. **BM25** scores a
+term $t$ in document $D$ with
+$$ \text{idf}(t)\cdot\frac{f(t,D)\,(k_1+1)}{f(t,D) + k_1\,(1 - b + b\,|D|/\text{avgdl})}, $$
+summed over query terms — term frequency $f$ saturating via $k_1$ and length-normalized via $b$. You
+don't memorize this; you recognize that it rewards rare query terms (idf) appearing often in short
+documents, which is exactly the exact-match strength vectors lack.
+
+## Hands-on implementation
+
+Reciprocal Rank Fusion merging a BM25 ranking and a vector ranking. Watch the document that ranks
+*well in both* lists win — the core reason hybrid beats either retriever alone.
+
+<CodeTutorial
+  title="Reciprocal Rank Fusion of lexical + vector results"
+  exerciseId="rrf-fusion"
+  language="python"
+  setup={`# No dependencies — fuse two ranked lists by rank, not raw score.`}
+  starter={`K = 60
+bm25_ranking   = ["docA", "docB", "docC", "docD"]   # best-first (lexical)
+vector_ranking = ["docC", "docA", "docE", "docB"]   # best-first (semantic)
+
+def rrf(rankings, k=K):
+    # TODO: for each list, add 1/(k + rank) to each doc's score (rank starts at 1).
+    # Return docs sorted by fused score, highest first, as (doc, score) pairs.
+    raise NotImplementedError
+
+for doc, s in rrf([bm25_ranking, vector_ranking]):
+    print("%.5f  %s" % (s, doc))`}
+  solution={`K = 60
+bm25_ranking   = ["docA", "docB", "docC", "docD"]
+vector_ranking = ["docC", "docA", "docE", "docB"]
+
+def rrf(rankings, k=K):
+    scores = {}
+    for ranking in rankings:
+        for rank, doc in enumerate(ranking, start=1):
+            scores[doc] = scores.get(doc, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda t: t[1], reverse=True)
+
+for doc, s in rrf([bm25_ranking, vector_ranking]):
+    print("%.5f  %s" % (s, doc))`}
+  expectedOutput={`0.03252  docA
+0.03227  docC
+0.03175  docB
+0.01587  docE
+0.01562  docD`}
+>
+docA wins not because it topped either list, but because it ranked near the top of <em>both</em>
+(1st lexical, 2nd vector) — RRF rewards cross-list agreement. docC (3rd + 1st) is a close second. docE
+and docD, each appearing in only one list, trail. No score normalization was needed; RRF used ranks
+alone, which is why it's robust to the two retrievers' incompatible score scales.
+</CodeTutorial>
+
+## Real-world applications
+
+Serious retrieval systems are almost always hybrid + rerank: enterprise search, RAG over technical docs
+(where error codes and API names demand exact match), and code search all combine BM25 with vectors and
+finish with a cross-encoder reranker. Vector databases and search engines (Elasticsearch, OpenSearch,
+and hosted vector stores) ship RRF as a built-in. The payoff is measurable on retrieval metrics
+([[s5-m3-l1]] evaluation), and it directly raises answer quality in RAG because the generator can only
+be as good as the context it's handed.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Reciprocal Rank Fusion (RRF)" source="Elastic" url="https://www.elastic.co/guide/en/elasticsearch/reference/current/rrf.html">
+    A clear, implementation-focused explanation of RRF for combining lexical and vector rankings.
+  </Resource>
+  <Resource kind="docs" title="Retrieve & Re-Rank" source="SBERT (Sentence-Transformers)" url="https://www.sbert.net/examples/applications/retrieve_rerank/README.html">
+    The bi-encoder-retrieve then cross-encoder-rerank pattern, with open-source models and code.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["What does each retriever miss?", "Why ranks instead of scores?"]} solution={"Hybrid search combines lexical (BM25) and vector (semantic) retrieval because their strengths are complementary: BM25 excels at exact-term matching (error codes, product names, rare keywords) but misses paraphrases; vector search captures meaning/paraphrase but can miss literal terms. Combining them recovers documents that either method alone would miss. You fuse with Reciprocal Rank Fusion rather than adding raw scores because the two retrievers produce scores on different, incompatible scales (a BM25 score and a cosine similarity aren't comparable), so summing them is meaningless and score-normalization is sensitive to outliers. RRF uses only each document's rank in each list — score = Σ 1/(k+rank) — which is scale-free, needs no normalization, and robustly rewards documents that rank well across both lists."}>
+Why does hybrid search (BM25 + vector) beat either method alone, and why is Reciprocal Rank Fusion
+preferred over simply adding the two retrievers' raw scores?
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Bi-encoder encodes separately; cross-encoder jointly.", "Why not rerank the whole corpus?"]} solution={"A bi-encoder (the embedding model used for retrieval) encodes the query and each document separately into vectors, then compares by cosine — fast and precomputable over a whole corpus, but the comparison is shallow because the two texts never interact during encoding. A cross-encoder feeds the query and a candidate document together through the model, attending jointly across both, producing a much more accurate relevance score — but it must run a full forward pass per (query, document) pair at query time and cannot be precomputed, so it is far too slow to score an entire corpus. Hence the two-stage pattern: use the fast bi-encoder (plus BM25) to retrieve a wide top-N cheaply (optimizing recall), then run the expensive cross-encoder only on those N candidates to reorder them precisely (optimizing precision). Reranking the whole corpus would be prohibitively slow and defeats the purpose of fast first-stage retrieval."}>
+Explain the difference between a bi-encoder and a cross-encoder, and why you rerank only the retrieved
+candidates rather than the whole corpus.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s5-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "Hybrid search combines vector retrieval with BM25 mainly to:",
+      options: [
+        "Reduce the embedding dimension",
+        "Cover both meaning (vectors) and exact terms (lexical), since each misses what the other catches",
+        "Avoid using a reranker",
+        "Make retrieval deterministic",
+      ],
+      answer: 1,
+      explanation: "Vectors miss literal terms like error codes; BM25 misses paraphrases — together they cover both.",
+    },
+    {
+      prompt: "Reciprocal Rank Fusion fuses result lists using:",
+      options: [
+        "The raw similarity scores added together",
+        "Only ranks: score = Σ 1/(k + rank), which is scale-free and needs no normalization",
+        "The longest document",
+        "The embedding norms",
+      ],
+      answer: 1,
+      explanation: "Rank-based fusion avoids the incompatible-scale problem and rewards cross-list agreement.",
+    },
+    {
+      prompt: "A cross-encoder reranker is run only on retrieved candidates because it:",
+      options: [
+        "Is less accurate than the bi-encoder",
+        "Scores query+document jointly (accurate) but too slowly to run over the whole corpus",
+        "Cannot handle text",
+        "Requires a GPU-free environment",
+      ],
+      answer: 1,
+      explanation: "Retrieve wide and cheap with the bi-encoder/BM25; rerank narrow and precise with the slow cross-encoder.",
+    },
+  ]}
+/>
