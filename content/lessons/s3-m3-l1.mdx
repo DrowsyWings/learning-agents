@@ -1,0 +1,195 @@
+## Intuitive explanation
+
+ReAct ([[s3-m2-l1]]) decides the next step *one at a time*, re-planning implicitly on every turn.
+That's flexible but can drift: on a long task the agent loses the thread, repeats work, or wanders.
+**Plan-and-Execute** fixes this by splitting the agent in two: first make a **plan** (a list of steps
+toward the goal), then **execute** the steps, re-planning only when reality diverges from the plan.
+Think "write the to-do list, then work it" versus "improvise each move."
+
+**Hierarchical agents** take the same decomposition one level up: a high-level **controller** (or
+"orchestrator") breaks a big goal into subtasks and hands each to a specialized **worker** agent, then
+assembles the results. A manager delegating to a team. This is how you scale agents to tasks too big
+for one loop's context or competence — and it's the bridge to multi-agent systems ([[s7-m1-l1]]).
+
+## Technical deep dive
+
+**Plan-and-Execute.**
+
+```mermaid
+flowchart TB
+  G["goal"] --> P["PLANNER: produce ordered steps"]
+  P --> E["EXECUTOR: run step i (a ReAct loop or tool call)"]
+  E --> C{"plan still valid?"}
+  C -->|yes, more steps| E
+  C -->|no / surprise| RP["RE-PLAN from current state"]
+  RP --> E
+  C -->|done| OUT["assemble answer"]
+```
+
+Trade-offs vs. ReAct:
+
+- **Upside:** an explicit plan keeps a long task coherent, is inspectable before any action runs
+  (you can gate/approve it), and parallelizes independent steps. Planning once avoids re-deriving the
+  whole strategy every turn.
+- **Downside:** a plan made before seeing results can be wrong; rigid execution of a stale plan is
+  brittle. The fix is **re-planning** when an observation contradicts the plan — which reintroduces
+  ReAct-style adaptivity at the step level. The art is choosing *how often* to re-plan.
+
+**Hierarchical (controller/worker).** A controller decomposes the goal and routes subtasks to workers,
+each of which may itself be a ReAct or plan-and-execute agent. Benefits: **context isolation** (each
+worker sees only its subtask, so no single context has to hold everything — directly easing
+[[s2-m3-l1]]), **specialization** (a worker tuned for code, another for search), and **parallelism**.
+Costs: coordination overhead, error propagation across layers, and the controller becoming a
+bottleneck or a single point of failure.
+
+<Callout variant="key" title="How to choose an architecture">
+Short, open-ended, adaptive task → <strong>ReAct</strong>. Long task with a knowable structure where
+coherence and up-front review matter → <strong>Plan-and-Execute</strong>. Task too big or too varied
+for one loop's context/skills → <strong>Hierarchical</strong>. These compose: a hierarchical
+controller plans, and each worker runs ReAct.
+</Callout>
+
+## Mathematical foundations
+
+Hierarchy's main payoff is **context cost**, and it's quadratic. From [[s2-m3-l1]], attention/history
+cost grows like $O(n^2)$ in the tokens a single loop must carry. Split a task of total size $N$ across
+$k$ workers each handling $\approx N/k$ tokens, and the per-worker cost is $O((N/k)^2)$; summed over
+$k$ workers that's
+$$ k\cdot\left(\frac{N}{k}\right)^2 = \frac{N^2}{k}, $$
+a factor-of-$k$ reduction versus a single agent's $O(N^2)$ — plus the controller's own smaller
+coordination context. That's the quantitative reason decomposition scales: isolating context per
+subtask turns one quadratic blob into $k$ smaller ones. The trade is coordination overhead and the risk
+that per-layer error rates compound ([[s3-m2-l3]], [[s7-m2-l1]]).
+
+## Hands-on implementation
+
+A plan-and-execute agent: a planner emits an ordered list of steps, and an executor runs each, carrying
+results forward. (Re-planning would slot in where the executor detects a surprise; here the plan holds.)
+
+<CodeTutorial
+  title="A plan-and-execute agent (mock planner + executor)"
+  exerciseId="plan-execute"
+  language="python"
+  setup={`# No dependencies — mock planner returns steps; executor runs each with a tool.`}
+  starter={`# Mock planner: decompose the goal into an ordered list of (tool, arg) steps.
+def plan(goal):
+    return [("search", goal), ("extract", "key fact"), ("summarize", "3 sentences")]
+
+TOOLS = {
+    "search":    lambda a: "raw results about " + a,
+    "extract":   lambda a: "extracted " + a,
+    "summarize": lambda a: "summary in " + a,
+}
+
+def execute(goal):
+    steps = plan(goal)
+    results = []
+    # TODO: run each (tool, arg) in order; collect each result into the results list.
+    # Return the ordered list of results (the executor's trace).
+    raise NotImplementedError
+
+for line in execute("history of agents"):
+    print(line)`}
+  solution={`def plan(goal):
+    return [("search", goal), ("extract", "key fact"), ("summarize", "3 sentences")]
+
+TOOLS = {
+    "search":    lambda a: "raw results about " + a,
+    "extract":   lambda a: "extracted " + a,
+    "summarize": lambda a: "summary in " + a,
+}
+
+def execute(goal):
+    steps = plan(goal)
+    results = []
+    for tool, arg in steps:
+        result = TOOLS[tool](arg)     # execute one planned step
+        results.append(tool + " -> " + result)
+    return results
+
+for line in execute("history of agents"):
+    print(line)`}
+  expectedOutput={`search -> raw results about history of agents
+extract -> extracted key fact
+summarize -> summary in 3 sentences`}
+>
+The planner lays out three ordered steps once; the executor runs them in sequence, carrying each result
+forward. Because the plan is explicit, you could print/approve it before any step runs, parallelize
+independent steps, or re-plan when a step's observation contradicts expectations — the adaptivity ReAct
+gets for free, added back deliberately where you need it.
+</CodeTutorial>
+
+## Real-world applications
+
+Deep-research products are canonical plan-and-execute: draft a research plan, then execute searches and
+syntheses against it. Coding agents often plan a multi-file change, then execute edits per file.
+Hierarchical controller/worker setups power "orchestrator dispatches specialist subagents" systems —
+the structure Stage 7 ([[s7-m1-l1]]) formalizes and Anthropic's multi-agent research system
+illustrates. Frameworks ([[s8-m1-l1]]) ship these as first-class patterns (planner nodes, supervisor
+graphs). Picking the right one up front saves enormous debugging later.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Plan-and-Solve Prompting" source="Wang et al., 2023 (arXiv)" url="https://arxiv.org/abs/2305.04091">
+    Devise-a-plan-then-execute prompting and why separating planning from execution improves multi-step
+    reasoning.
+  </Resource>
+  <Resource kind="blog" title="Building effective agents" source="Anthropic" url="https://www.anthropic.com/engineering/building-effective-agents">
+    Covers orchestrator-workers and other composed patterns, with guidance on when hierarchy is worth
+    its overhead.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["When does an up-front plan help?", "What's the brittleness, and the fix?"]} solution={"ReAct decides one step at a time, re-planning implicitly every turn — maximally adaptive but prone to drift on long tasks. Plan-and-Execute makes an explicit ordered plan first, then executes it, which keeps long, structured tasks coherent, lets you inspect/approve the plan before acting, and parallelizes independent steps. Prefer Plan-and-Execute when the task is long and its structure is knowable in advance and coherence/up-front review matter; prefer ReAct when the task is short, open-ended, and the path must be discovered as you go. Plan-and-Execute's weakness is brittleness: a plan made before seeing results can be wrong and rigidly executing a stale plan fails. The fix is re-planning — when an observation contradicts the plan, re-plan from the current state, which reintroduces ReAct-style adaptivity at the step level."}>
+Contrast Plan-and-Execute with ReAct: when is each the better choice, and how does re-planning address
+Plan-and-Execute's main weakness?
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["Single agent carries O(N^2).", "Split N across k workers; sum the per-worker cost."]} solution={"A single agent must carry the whole task in one context, so its history/attention cost scales as O(N^2) in total tokens N. A hierarchical split gives each of k workers about N/k tokens, costing O((N/k)^2) each; summed over k workers the total is k·(N/k)^2 = N^2/k — a factor-of-k reduction versus O(N^2), plus a smaller controller coordination context. So decomposition turns one quadratic context into k smaller quadratics, which is why hierarchy scales to tasks too large for one loop. The trade-offs are coordination overhead, the controller as a potential bottleneck/single point of failure, and per-layer error rates that compound across the hierarchy."}>
+Using the $O(n^2)$ context-cost model, show why splitting a task of size $N$ across $k$ workers reduces
+total context cost, and state the trade-offs that come with the hierarchy.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s3-m3-l1-quiz"
+  questions={[
+    {
+      prompt: "Plan-and-Execute differs from ReAct mainly in that it:",
+      options: [
+        "Never uses tools",
+        "Produces an explicit ordered plan first, then executes it (re-planning on surprises) instead of deciding one step at a time",
+        "Uses a smaller model",
+        "Cannot handle long tasks",
+      ],
+      answer: 1,
+      explanation: "Plan first (inspectable, coherent, parallelizable), execute, and re-plan when observations contradict the plan.",
+    },
+    {
+      prompt: "The primary benefit of a hierarchical controller/worker architecture is:",
+      options: [
+        "It removes the need for a step budget",
+        "Context isolation, specialization, and parallelism — each worker handles only its subtask",
+        "It makes the model deterministic",
+        "It eliminates coordination overhead",
+      ],
+      answer: 1,
+      explanation: "Decomposition isolates context per subtask (easing the O(n²) cost) and lets specialized workers run in parallel.",
+    },
+    {
+      prompt: "Which task best fits a plain ReAct agent rather than Plan-and-Execute or hierarchy?",
+      options: [
+        "A long multi-file refactor with a knowable structure",
+        "A short, open-ended lookup where the next step depends on what you just found",
+        "A task far too large for one context window",
+        "A task needing up-front human approval of the full plan",
+      ],
+      answer: 1,
+      explanation: "Short, adaptive, discover-as-you-go tasks are exactly ReAct's sweet spot.",
+    },
+  ]}
+/>

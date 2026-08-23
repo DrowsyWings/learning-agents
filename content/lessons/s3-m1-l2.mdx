@@ -1,0 +1,193 @@
+## Intuitive explanation
+
+An agent is a loop, and every loop needs three things: a way to **sense** (read observations), a way to
+**think** (decide the next action), and a way to **act** (execute it and get a new observation). This is
+the **sense–think–act** cycle, borrowed from classical robotics and control theory, and it's the
+skeleton underneath every agent architecture you'll meet in this stage.
+
+The piece beginners underestimate is **state** — what the agent carries from one turn to the next. A
+model is stateless ([[s2-m1-l1]]); it remembers nothing between calls. So *you* must thread the
+accumulated history (what it has done, what it observed) into each new decision. The agent's
+"memory of this task" is just the state you reconstruct and feed back in every step. Get state wrong
+and the agent repeats actions, forgets results, or loops forever.
+
+## Technical deep dive
+
+Formally, the loop is a function applied repeatedly. At step $t$ the agent has a **state** $s_t$ (the
+task, the actions taken, the observations seen so far). A **policy** maps state to an action,
+$a_t = \pi(s_t)$. Executing the action against the environment yields an **observation**
+$o_t = \text{env}(a_t)$. State updates: $s_{t+1} = s_t \cup \{a_t, o_t\}$. Repeat until a **termination
+condition** fires.
+
+```mermaid
+flowchart LR
+  S["state s_t<br/>(goal + history)"] --> T["think: a_t = policy(s_t)"]
+  T --> ACT["act: execute a_t"]
+  ACT --> O["observe: o_t = env(a_t)"]
+  O --> U["update: s_(t+1) = s_t + (a_t, o_t)"]
+  U -->|not terminated| S
+  U -->|terminated| DONE["return answer"]
+```
+
+**What goes in state.** At minimum: the goal, and the running trace of (action, observation) pairs.
+Often also: scratchpad reasoning, a step counter, and derived facts. In an LLM agent this state is
+literally rendered into the prompt each turn — which is why [[s2-m3-l1]] (context engineering) and
+agent design are the same problem seen from two angles.
+
+**Termination.** A loop that never stops is a bug, not an agent. Three honest stopping conditions:
+the model emits a "finish" action with an answer; a **step/token budget** is exhausted (the safety
+net, [[s3-m3-l2]]); or a success check passes (e.g. tests go green). Always have the budget as a
+backstop even when you expect the model to finish cleanly.
+
+<Callout variant="key" title="The model is stateless; the loop is not">
+The LLM forgets everything between calls. Continuity comes entirely from the state you rebuild and pass
+back in. "Agent memory" at this level is just disciplined state-threading through the loop.
+</Callout>
+
+## Mathematical foundations
+
+The loop is a discrete dynamical system. Define the transition as
+$$ s_{t+1} = f\big(s_t,\; \pi(s_t)\big), $$
+where $f$ folds the chosen action and its observation into the state. The process halts at the first
+step $T$ where a termination predicate $\text{done}(s_T)$ is true:
+$$ T = \min\{\,t : \text{done}(s_t)\,\}. $$
+Two things must hold for this to be well-behaved. **Progress**: each step should move toward
+termination (otherwise $T$ may be infinite) — in practice the model isn't guaranteed to make progress,
+which is why we impose a hard bound $T \le T_{\max}$. **Observability**: $\pi$ can only decide well if
+$s_t$ actually contains the information it needs — a state that drops past observations forces blind
+re-decisions. This is the same framing MDPs make rigorous in [[s4-m2-l1]]; here we keep it concrete.
+
+## Hands-on implementation
+
+A minimal but complete agent loop with explicit state, a step budget, and a clean termination path —
+the structure every later architecture specializes.
+
+<CodeTutorial
+  title="The sense–think–act loop with explicit state"
+  exerciseId="agent-loop-state"
+  language="python"
+  setup={`# No dependencies — a mock policy stands in for the LLM's decision.`}
+  starter={`def run_agent(goal, policy, tools, max_steps=6):
+    state = {"goal": goal, "trace": []}   # trace = list of (action, observation)
+    for step in range(max_steps):
+        action = policy(state)            # THINK: decide next action from current state
+        if action["type"] == "finish":   # TERMINATE cleanly
+            return {"answer": action["answer"], "steps": step}
+        # TODO: ACT (run the tool), OBSERVE (capture result),
+        #       UPDATE state by appending (action, observation) to the trace.
+        raise NotImplementedError
+    return {"answer": "step budget exhausted", "steps": max_steps}
+
+# mock policy: look up the goal, then add 2+3 from a calculator, then finish.
+def policy(state):
+    seen = [a["tool"] for a, _ in state["trace"]]
+    if "search" not in seen:
+        return {"type": "action", "tool": "search", "arg": state["goal"]}
+    if "calc" not in seen:
+        return {"type": "action", "tool": "calc", "arg": "2+3"}
+    return {"type": "finish", "answer": "done using " + str(len(state["trace"])) + " observations"}
+
+tools = {"search": lambda q: "result for " + q, "calc": lambda e: str(eval(e))}
+print(run_agent("find the answer", policy, tools))`}
+  solution={`def run_agent(goal, policy, tools, max_steps=6):
+    state = {"goal": goal, "trace": []}
+    for step in range(max_steps):
+        action = policy(state)
+        if action["type"] == "finish":
+            return {"answer": action["answer"], "steps": step}
+        observation = tools[action["tool"]](action["arg"])   # ACT + OBSERVE
+        state["trace"].append((action, observation))         # UPDATE state
+    return {"answer": "step budget exhausted", "steps": max_steps}
+
+def policy(state):
+    seen = [a["tool"] for a, _ in state["trace"]]
+    if "search" not in seen:
+        return {"type": "action", "tool": "search", "arg": state["goal"]}
+    if "calc" not in seen:
+        return {"type": "action", "tool": "calc", "arg": "2+3"}
+    return {"type": "finish", "answer": "done using " + str(len(state["trace"])) + " observations"}
+
+tools = {"search": lambda q: "result for " + q, "calc": lambda e: str(eval(e))}
+print(run_agent("find the answer", policy, tools))`}
+  expectedOutput={`{'answer': 'done using 2 observations', 'steps': 2}`}
+>
+State starts as just the goal and an empty trace. Each turn the policy reads the trace to decide what's
+left to do, the loop executes and appends the observation, and termination returns after the model
+signals "finish" — here at step 2, after two tool observations. The step budget is the backstop that
+guarantees the loop halts even if the policy never says "finish".
+</CodeTutorial>
+
+## Real-world applications
+
+Every framework agent ([[s8-m1-l1]]) is this loop with ergonomics bolted on; LangGraph makes the state
+object and transitions explicit as a graph, which is exactly $s_{t+1} = f(s_t, a_t)$ drawn as nodes and
+edges. ReAct ([[s3-m2-l1]]) specializes the "think" step into interleaved reasoning; Plan-and-Execute
+([[s3-m3-l1]]) splits "think" into a planning phase and an execution phase. Debugging a misbehaving
+agent almost always comes down to inspecting the state trace: what did it see, and what did it decide
+from it?
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="LLM Powered Autonomous Agents" source="Lilian Weng" url="https://lilianweng.github.io/posts/2023-06-23-agent/">
+    Lays out the agent as planning + memory + action over a loop — the state-threading view made
+    concrete.
+  </Resource>
+  <Resource kind="docs" title="LangGraph: low-level agent orchestration" source="LangChain" url="https://langchain-ai.github.io/langgraph/">
+    A framework built explicitly around agent state and transitions as a graph — the loop of this
+    lesson, productionized.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["The model remembers nothing between calls.", "Where does continuity come from?"]} solution={"LLMs are stateless — each API call is independent and the model retains nothing from previous calls. So an agent's continuity across steps cannot come from the model; it must come from state that the loop maintains and re-supplies each turn. At minimum this state holds the goal and the running trace of (action, observation) pairs, which you render into the prompt every step. If you fail to thread this state back in, the model re-decides blindly, repeats actions it already took, and ignores results it already obtained. 'Agent memory' at this level is simply disciplined reconstruction and passing of this state through the loop."}>
+Explain why an agent needs explicit state even though it's built on an LLM, and what breaks if the
+state isn't threaded back into each step.
+</Exercise>
+
+<Exercise kind="architecture" difficulty="medium" hints={["Model-signalled finish; budget; success check.", "Why keep the budget even if you expect a clean finish?"]} solution={"Three sound termination conditions: (1) the model emits an explicit 'finish'/answer action; (2) a step or token budget is exhausted (the hard safety net); (3) an external success check passes, e.g. a verifier or tests going green. You keep the budget as a backstop even when expecting a clean finish because the model is not guaranteed to make progress or to ever emit 'finish' — it can loop, oscillate, or stall. Without a bound T ≤ T_max the loop can run forever (or until cost blows up). The budget converts a potentially unbounded process into a guaranteed-halting one."}>
+List three valid termination conditions for an agent loop and explain why you keep a step/token budget
+even when you expect the model to finish cleanly on its own.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s3-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "The three phases of the agent's core cycle are:",
+      options: [
+        "Compile, link, run",
+        "Sense (observe), think (decide), act (execute)",
+        "Train, validate, test",
+        "Prompt, cache, stream",
+      ],
+      answer: 1,
+      explanation: "Observe the current state, decide the next action, execute it to get a new observation — then repeat.",
+    },
+    {
+      prompt: "Why must an agent maintain explicit state across steps?",
+      options: [
+        "To make the model larger",
+        "Because the LLM is stateless and remembers nothing between calls, so continuity must be rebuilt and passed in each turn",
+        "To avoid using tools",
+        "Because state makes the model deterministic",
+      ],
+      answer: 1,
+      explanation: "The loop threads the goal + (action, observation) trace back into each decision; the model itself carries nothing over.",
+    },
+    {
+      prompt: "A step/token budget in the loop primarily provides:",
+      options: [
+        "Higher accuracy",
+        "A guaranteed-halting backstop so the loop terminates even if the model never signals 'finish'",
+        "Faster tokenization",
+        "Lower temperature",
+      ],
+      answer: 1,
+      explanation: "The model isn't guaranteed to make progress; the budget bounds T ≤ T_max so the loop always stops.",
+    },
+  ]}
+/>

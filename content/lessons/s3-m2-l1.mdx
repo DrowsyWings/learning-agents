@@ -1,0 +1,212 @@
+## Intuitive explanation
+
+The tool-calling loop ([[s2-m2-l3]]) lets a model *act*. Chain-of-thought ([[s1-m2-l3]] and the CoT
+paper below) lets a model *reason* before answering. **ReAct** (Reason + Act) is the simple, powerful
+idea of **interleaving the two**: the model thinks a little, takes one action, reads the observation,
+thinks again in light of it, acts again — step by step toward the goal.
+
+Why interleave instead of planning everything up front? Because the world talks back. A pure plan
+made before seeing any results is a guess; ReAct lets the agent *adapt* — its next thought is informed
+by what the last action actually returned. The reasoning keeps the agent on track (less flailing); the
+acting keeps the reasoning grounded in real observations (less hallucination). This loop is the single
+most common agent pattern in production, and it's barely more than the loop you already built.
+
+## Technical deep dive
+
+A ReAct step produces a structured trace with three recurring parts:
+
+- **Thought** — free-text reasoning about what to do next given everything seen so far.
+- **Action** — a tool call (name + input), or a `finish` with the final answer.
+- **Observation** — the tool's result, appended to the trace for the next step.
+
+The trace accumulates as `Thought → Action → Observation → Thought → Action → Observation → …` until a
+`finish` action carries the answer. That entire trace is the agent's state ([[s3-m1-l2]]), re-fed into
+the model each turn.
+
+```mermaid
+flowchart TB
+  Q["goal"] --> TH["Thought: reason about next step"]
+  TH --> AC{"Action"}
+  AC -->|tool call| OB["Observation: tool result"]
+  OB --> TH
+  AC -->|finish| ANS["final answer"]
+```
+
+**Why the thought matters.** Forcing an explicit thought before each action measurably improves tool
+choice and reduces hallucinated actions — the model commits to a rationale it can then act on, rather
+than pattern-matching straight to a tool. It also makes the agent *inspectable*: when it goes wrong,
+the thoughts tell you *why* it chose the wrong action.
+
+**Failure modes to know.** ReAct agents (1) **loop** — repeating the same action because they don't
+notice an observation already answered the question (fix: good state + a step budget, [[s3-m3-l2]]);
+(2) **hallucinate observations** — "imagining" a tool result instead of waiting for the real one (fix:
+strict parsing, never let the model fabricate the Observation line); (3) **thrash on bad tools** —
+picking the wrong tool for the task (fix: better tool descriptions and selection, [[s3-m2-l3]]).
+
+<Callout variant="warning" title="The model must not write its own observations">
+Parse the model's output only up to the Action. Execute the tool yourself and append the real
+Observation. If you let the model continue past the action, it will happily hallucinate a result and
+reason from fiction.
+</Callout>
+
+## Mathematical foundations
+
+ReAct doesn't add an equation so much as change *what the policy conditions on*. In the bare loop the
+action was $a_t = \pi(s_t)$. ReAct inserts a reasoning token sequence $r_t$ sampled first, and the
+action is conditioned on it:
+$$ r_t \sim \pi(\cdot \mid s_t), \qquad a_t \sim \pi(\cdot \mid s_t, r_t). $$
+Because the action distribution is now conditioned on the model's own elaborated reasoning $r_t$, it
+concentrates probability on more appropriate actions — the same mechanism as chain-of-thought
+([[s1-m2-l3]]), applied to *action selection* rather than final-answer generation. The cost is extra
+tokens per step (the thoughts), which is the price of the reliability and inspectability you buy; the
+routing/cost trade-offs from [[s2-m3-l3]] apply directly.
+
+## Hands-on implementation
+
+A complete ReAct loop from scratch against a mock model that emits Thought/Action lines. The harness
+parses the action, executes the real tool, appends the real observation, and repeats — with a step
+budget as the backstop.
+
+<CodeTutorial
+  title="A ReAct loop from scratch (mock model)"
+  exerciseId="react-loop"
+  language="python"
+  setup={`# No dependencies — a mock model emits Thought + Action each turn.`}
+  starter={`# Tools the agent can call.
+def search(q):
+    return "Paris is the capital of France."
+def finish(answer):
+    return answer
+TOOLS = {"search": search}
+
+# Mock ReAct model: step 0 -> search; step 1 (after an observation) -> finish.
+class MockReAct:
+    def step(self, trace):
+        saw_obs = any(kind == "observation" for kind, _ in trace)
+        if not saw_obs:
+            return ("Thought: I need the capital, so I will search.",
+                    {"tool": "search", "arg": "capital of France"})
+        last_obs = [text for kind, text in trace if kind == "observation"][-1]
+        return ("Thought: The observation answers the question.",
+                {"tool": "finish", "arg": last_obs})
+
+def react(goal, model, tools, max_steps=5):
+    trace = [("goal", goal)]
+    for step in range(max_steps):
+        thought, action = model.step(trace)
+        trace.append(("thought", thought))
+        # TODO: if action tool is "finish", return action["arg"].
+        # else execute tools[action["tool"]](action["arg"]), append ("observation", result).
+        raise NotImplementedError
+    return "step budget exhausted"
+
+print(react("What is the capital of France?", MockReAct(), TOOLS))`}
+  solution={`def search(q):
+    return "Paris is the capital of France."
+TOOLS = {"search": search}
+
+class MockReAct:
+    def step(self, trace):
+        saw_obs = any(kind == "observation" for kind, _ in trace)
+        if not saw_obs:
+            return ("Thought: I need the capital, so I will search.",
+                    {"tool": "search", "arg": "capital of France"})
+        last_obs = [text for kind, text in trace if kind == "observation"][-1]
+        return ("Thought: The observation answers the question.",
+                {"tool": "finish", "arg": last_obs})
+
+def react(goal, model, tools, max_steps=5):
+    trace = [("goal", goal)]
+    for step in range(max_steps):
+        thought, action = model.step(trace)
+        trace.append(("thought", thought))
+        if action["tool"] == "finish":
+            return action["arg"]
+        result = tools[action["tool"]](action["arg"])   # harness runs the REAL tool
+        trace.append(("observation", result))           # append the REAL observation
+    return "step budget exhausted"
+
+answer = react("What is the capital of France?", MockReAct(), TOOLS)
+print(answer)
+# Trace shape: goal -> thought -> observation -> thought -> finish`}
+  expectedOutput={`Paris is the capital of France.`}
+>
+Each turn the model emits a Thought and an Action; the harness never lets the model write the
+Observation — it executes the tool and appends the real result. The second thought is conditioned on
+that observation, so the model finishes instead of searching again. Swap `MockReAct` for a real model
+prompted in the Thought/Action format and this is a working ReAct agent.
+</CodeTutorial>
+
+## Real-world applications
+
+ReAct is the default loop behind most "agentic" products: research assistants that search-read-search,
+coding agents that read-edit-test, and tool-using chat agents. Native tool-calling APIs ([[s2-m2-l3]])
+are effectively ReAct with the Thought carried in the model's reasoning and the Action as a structured
+`tool_use` block — same pattern, cleaner interface. Reflection ([[s3-m2-l2]]) adds a critique step to
+this loop; Plan-and-Execute ([[s3-m3-l1]]) front-loads the reasoning into an explicit plan. If you
+learn one agent pattern deeply, make it this one.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="ReAct: Synergizing Reasoning and Acting in Language Models" source="Yao et al., 2022 (arXiv)" url="https://arxiv.org/abs/2210.03629">
+    The original paper — the Thought/Action/Observation format and evidence that interleaving beats
+    reasoning-only or acting-only.
+  </Resource>
+  <Resource kind="paper" title="Chain-of-Thought Prompting Elicits Reasoning in LLMs" source="Wei et al., 2022 (arXiv)" url="https://arxiv.org/abs/2201.11903">
+    The reasoning half of ReAct: why eliciting explicit intermediate steps improves decisions.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["What does the thought buy you?", "What does the observation buy you?"]} solution={"ReAct interleaves reasoning (Thought) and acting (Action), reading the real Observation before the next Thought. The thought conditions action selection on explicit reasoning, concentrating probability on more appropriate actions and making the agent inspectable (you can see why it chose an action). The acting grounds the reasoning in real observations, so the next thought reacts to what actually happened rather than to a guess made up front. Versus reasoning-only (chain-of-thought alone), ReAct can gather new information and correct course; versus acting-only (tool calls with no reasoning), ReAct chooses tools more reliably and flails less. The interleaving is what lets the agent adapt as the environment responds."}>
+Explain what ReAct interleaves and why that interleaving outperforms both reasoning-only and
+acting-only approaches.
+</Exercise>
+
+<Exercise kind="debugging" difficulty="hard" hints={["Who should write the Observation line?", "What stops an infinite loop?"]} solution={"Two classic failures: (1) Letting the model generate the Observation itself — it will hallucinate a plausible-but-fake tool result and then reason from fiction. Fix: parse the model output only up to the Action, execute the tool in the harness, and append the REAL observation; never let the model's output past the action enter the trace as an observation. (2) Looping — repeating the same action because the state doesn't surface that an earlier observation already answered the question, or because the model simply never emits 'finish'. Fix: maintain a complete trace so prior observations are visible to the next thought, detect repeated identical actions, and impose a step/token budget as a hard backstop so the loop always halts."}>
+Name two common ReAct failure modes and the concrete fix for each (one must concern who is allowed to
+write the Observation).
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s3-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "ReAct interleaves:",
+      options: [
+        "Training and inference",
+        "Reasoning (Thought) and acting (Action), reading a real Observation between actions",
+        "Two different models",
+        "Prompting and fine-tuning",
+      ],
+      answer: 1,
+      explanation: "Thought → Action → Observation, repeated — reasoning grounded by real tool results each step.",
+    },
+    {
+      prompt: "Who should produce the Observation in a ReAct loop?",
+      options: [
+        "The model, as part of its generation",
+        "The harness, by executing the real tool and appending the result",
+        "The user, manually each turn",
+        "A second LLM",
+      ],
+      answer: 1,
+      explanation: "If the model writes the observation it will hallucinate a result; the harness must run the tool and supply the real one.",
+    },
+    {
+      prompt: "Conditioning the action on an explicit Thought helps mainly because:",
+      options: [
+        "It makes the model deterministic",
+        "It concentrates the action distribution on more appropriate actions (like chain-of-thought for action selection) and makes the agent inspectable",
+        "It removes the need for tools",
+        "It shortens the context",
+      ],
+      answer: 1,
+      explanation: "a_t ~ π(·|s_t, r_t): reasoning first steers tool choice and exposes the agent's rationale for debugging.",
+    },
+  ]}
+/>

@@ -1,0 +1,202 @@
+## Intuitive explanation
+
+You now know how to make a model call tools in a loop ([[s2-m2-l3]]). That loop is the seed of an
+**agent** — but not every system that uses an LLM is an agent, and treating them as the same thing
+leads to over-engineered, unreliable software. Three terms get muddled constantly:
+
+- A **chatbot** responds to input. You say something, it answers. No actions on the world, no
+  multi-step pursuit of a goal — just input → output, turn by turn.
+- A **workflow** is a *fixed* sequence of LLM calls and code that *you* orchestrate. The control flow
+  is written by you in advance: "summarize, then classify, then route." The LLM fills in steps; it
+  does not decide the path.
+- An **agent** decides *its own* control flow. Given a goal, it chooses what to do next — which tool
+  to call, whether to keep going, when it's done — in a loop it drives itself. The path is discovered
+  at runtime, not pre-written.
+
+The dividing line is **who controls the flow**: you (workflow) or the model (agent).
+
+## Technical deep dive
+
+An operational definition: *an agent is an LLM running in a loop, choosing actions (tool calls) based
+on observations, until it decides a goal is met.* Three properties fall out of that:
+
+- **Autonomy** — the model picks the next action; you don't hard-code the sequence.
+- **Environment interaction** — actions produce observations (tool results) that feed the next
+  decision. Without this feedback loop you just have a one-shot generation.
+- **Goal-directedness** — the loop runs toward an objective and terminates when it's reached (or a
+  budget is hit, [[s3-m3-l2]]).
+
+Think of it as a **spectrum of autonomy**, not a binary:
+
+```mermaid
+flowchart LR
+  A["single LLM call<br/>(no actions)"] --> B["chain / workflow<br/>(you control flow)"]
+  B --> C["router<br/>(LLM picks 1 branch)"]
+  C --> D["agent<br/>(LLM controls the loop)"]
+  D --> E["multi-agent<br/>(agents coordinate)"]
+```
+
+<Callout variant="key" title="The decision rule">
+Add autonomy only when the task genuinely needs it. If you can enumerate the steps in advance, write a
+workflow — it's cheaper, faster, and far easier to test and debug. Reach for an agent only when the
+path can't be known ahead of time.
+</Callout>
+
+**When you actually need an agent.** Anthropic's guidance (resource below) is blunt: most "AI
+features" should be workflows, not agents. Use an agent only when (1) the task is open-ended and the
+number/order of steps can't be predicted, (2) the value justifies the extra cost and latency, and
+(3) you can tolerate and recover from errors (the loop will sometimes go wrong). If all three don't
+hold, a fixed workflow wins.
+
+## Mathematical foundations
+
+There's no new equation here — the distinction is structural, about control flow — but one quantity is
+worth naming because it drives the cost of autonomy. A workflow with a fixed $k$ LLM calls costs
+$O(k)$ and $k$ is known at design time. An agent runs an unknown number of steps $T$ until it decides
+to stop, so its cost is a **random variable** $\mathbb{E}[T]\cdot c_{\text{step}}$ where each step's
+context grows as history accumulates ([[s2-m2-l4]]). That unboundedness — $T$ is not known in advance —
+is exactly what makes agents powerful *and* what makes them require guards and budgets ([[s3-m3-l2]]).
+A workflow trades flexibility for a predictable, bounded cost.
+
+## Hands-on implementation
+
+The clearest way to feel the difference is to see the *same capability* expressed as a workflow and as
+an agent. Below, a fixed two-step pipeline versus a loop where the model decides when to stop.
+
+<CodeTutorial
+  title="Workflow vs. agent: who controls the flow?"
+  exerciseId="workflow-vs-agent"
+  language="python"
+  setup={`# No dependencies — a mock model stands in for a real LLM.`}
+  starter={`# A WORKFLOW: you write the control flow. The LLM only fills in steps.
+def workflow(doc, llm):
+    summary = llm("summarize", doc)        # step 1 (you decide)
+    label = llm("classify", summary)       # step 2 (you decide)
+    return label                           # you decide it is done
+
+# An AGENT: the model decides the next action each turn, in a loop you don't pre-sequence.
+def agent(goal, llm, tools, max_steps=5):
+    # TODO: loop up to max_steps:
+    #   ask llm for the next action given goal + observations so far
+    #   if action is "finish", return the answer
+    #   else execute the chosen tool, record the observation, continue
+    raise NotImplementedError
+
+# mock LLM: in workflow mode returns canned strings; in agent mode drives a 2-action plan.
+def llm(mode, x):
+    return {"summarize": "short summary", "classify": "NEWS"}[mode]
+
+print("workflow:", workflow("long document ...", llm))`}
+  solution={`def workflow(doc, llm):
+    summary = llm("summarize", doc)
+    label = llm("classify", summary)
+    return label
+
+def agent(goal, policy, tools, max_steps=5):
+    observations = []
+    for step in range(max_steps):
+        action = policy(goal, observations)     # the MODEL chooses the next action
+        if action["type"] == "finish":
+            return action["answer"]
+        result = tools[action["tool"]](action["arg"])
+        observations.append((action["tool"], result))
+    return "stopped: step budget exhausted"
+
+# mock policy: look something up, then finish using what it found.
+def policy(goal, observations):
+    if not observations:
+        return {"type": "action", "tool": "lookup", "arg": goal}
+    found = observations[-1][1]
+    return {"type": "finish", "answer": f"answer based on: {found}"}
+
+tools = {"lookup": lambda q: "fact about " + q}
+
+def llm(mode, x):
+    return {"summarize": "short summary", "classify": "NEWS"}[mode]
+
+print("workflow:", workflow("long document ...", llm))
+print("agent:   ", agent("capital of France", policy, tools))`}
+  expectedOutput={`workflow: NEWS
+agent:    answer based on: fact about capital of France`}
+>
+The workflow's two steps are written by you; swap the goal and the same two calls still run in the same
+order. The agent's `policy` chooses each action from the observations so far — give it a different goal
+and it would take a different path. That shift of control from your code to the model is the whole
+definition of an agent.
+</CodeTutorial>
+
+## Real-world applications
+
+Coding assistants that explore a repo, read files, run tests, and iterate are agents — the step
+sequence can't be known in advance. A customer-support "summarize → look up order → draft reply" bot is
+usually a *workflow* (fixed steps) and is better built as one. Deep-research tools that decide which
+sources to pull next are agents. The engineering discipline is to classify honestly: many products
+marketed as "agents" are workflows wearing a costume, and are more reliable for it. Everything in
+Stages 3–10 ([[s3-m2-l1]], [[s7-m1-l1]], [[s10-m1-l1]]) builds on the agent end of this spectrum.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="Building effective agents" source="Anthropic" url="https://www.anthropic.com/engineering/building-effective-agents">
+    The canonical, practical taxonomy of workflows vs. agents and when to use each. Read this before
+    building anything agentic.
+  </Resource>
+  <Resource kind="blog" title="LLM Powered Autonomous Agents" source="Lilian Weng" url="https://lilianweng.github.io/posts/2023-06-23-agent/">
+    A broad, well-cited survey of the agent components (planning, memory, tool use) that the rest of
+    this stage unpacks.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Who writes the control flow?", "Is the number of steps known in advance?"]} solution={"A workflow has control flow you write in advance: a fixed, enumerable sequence of LLM calls and code (e.g. summarize → classify → route). The LLM fills in steps but does not choose the path, so the number and order of steps are known at design time, making it cheap, fast, and easy to test. An agent lets the model control the flow: given a goal it chooses the next action from observations, in a loop it drives itself, so the path and number of steps are discovered at runtime. Use an agent only when the steps can't be predicted in advance, the value justifies the added cost/latency, and errors are recoverable; otherwise a workflow is the better engineering choice."}>
+Define the difference between a workflow and an agent in terms of control flow, and state the condition
+under which you should reach for an agent rather than a workflow.
+</Exercise>
+
+<Exercise kind="architecture" difficulty="medium" hints={["Can you enumerate the steps?", "What varies per input?"]} solution={"Classify each: (a) 'Translate incoming emails to English then tag urgency' is a WORKFLOW — two fixed steps every time. (b) 'Given a bug report, find the cause in a large codebase and propose a fix' is an AGENT — the files to read and steps to take can't be known in advance and depend on what's discovered. (c) 'Route a support ticket to one of five queues' is a ROUTER (a minimal branch choice), closer to a workflow than a full agent. The rule: if you can write the step sequence ahead of time, it's a workflow; if the path must be discovered at runtime, it's an agent."}>
+Classify each as workflow, router, or agent and justify: (a) translate emails then tag urgency;
+(b) find the cause of a bug in a large codebase and propose a fix; (c) route a ticket to one of five
+queues.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s3-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "The defining difference between a workflow and an agent is:",
+      options: [
+        "Agents use bigger models",
+        "In a workflow you control the flow in advance; in an agent the model controls the flow at runtime",
+        "Workflows cannot call tools",
+        "Agents never use LLMs",
+      ],
+      answer: 1,
+      explanation: "The dividing line is who decides the next step — your code (workflow) or the model (agent).",
+    },
+    {
+      prompt: "Which is NOT one of the conditions that justify building an agent instead of a workflow?",
+      options: [
+        "The steps can't be predicted in advance",
+        "The value justifies the extra cost and latency",
+        "Errors can be caught and recovered from",
+        "The task can be fully enumerated as fixed steps",
+      ],
+      answer: 3,
+      explanation: "If you can enumerate fixed steps, that's exactly when you should write a workflow, not an agent.",
+    },
+    {
+      prompt: "An operational definition of an agent is:",
+      options: [
+        "Any program that calls an LLM once",
+        "An LLM running in a loop, choosing actions from observations until a goal is met",
+        "A chatbot with a nicer UI",
+        "A fixed pipeline of model calls",
+      ],
+      answer: 1,
+      explanation: "Autonomy + environment interaction + goal-directedness in a self-driven loop defines an agent.",
+    },
+  ]}
+/>

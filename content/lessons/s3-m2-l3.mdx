@@ -1,0 +1,207 @@
+## Intuitive explanation
+
+An agent with ten tools faces two problems the single-tool loop never did: **which tool do I call?** and
+**what do I do with the messy thing it returned?** Tool *selection* and observation *processing* are the
+unglamorous skills that separate a demo agent from a reliable one. Give the model a vague tool
+description and it picks wrong; hand it a 50 KB raw API response and it drowns, hallucinates, or blows
+the context budget.
+
+The mental model: a tool's **description is its interface to the model's reasoning** — it's how the
+model decides when the tool applies, written in natural language instead of a type signature. And an
+**observation must be processed before it re-enters the loop** — truncated, parsed, summarized, or
+error-wrapped — because whatever you append becomes the input to the next decision ([[s3-m1-l2]]).
+
+## Technical deep dive
+
+**Tool selection.** The model chooses among tools from their names, descriptions, and parameter
+schemas. Make selection reliable by:
+
+- **Writing descriptions for the decider, not the implementer.** Say *when* to use the tool and *when
+  not to*, with a one-line example trigger. "Searches internal docs. Use for company-specific policy
+  questions; do NOT use for general knowledge." beats "queries the docs index."
+- **Keeping the tool set small and non-overlapping.** Two tools that could plausibly both apply make
+  selection a coin flip. Fewer, sharper tools select better. If you have many, consider a routing step
+  or namespacing ([[s6-m1-l1]]).
+- **Validating inputs before executing.** The model will sometimes emit malformed arguments; check
+  against the schema and return a corrective error rather than crashing ([[s2-m2-l2]]).
+
+**Observation processing.** A raw tool result is rarely the right thing to append verbatim:
+
+- **Truncate / select** — keep the relevant fields, drop pagination noise and huge blobs (context
+  budget, [[s2-m3-l1]]).
+- **Normalize** — turn heterogeneous results (JSON, HTML, plain text) into a consistent, compact shape
+  the model reads the same way every time.
+- **Summarize** when a result is large but the gist suffices ([[s2-m3-l1]]).
+- **Wrap errors as observations, not exceptions** — a failed tool call should return a readable error
+  string the agent can react to, so the loop can recover instead of dying.
+
+```mermaid
+flowchart LR
+  A["model picks tool<br/>(from descriptions)"] --> V{"args valid?"}
+  V -->|no| E1["observation: 'error: bad args, expected ...'"]
+  V -->|yes| X["execute tool"]
+  X -->|ok| P["process: truncate / normalize / summarize"]
+  X -->|exception| E2["observation: 'error: <message>'"]
+  P --> OBS["clean observation -> next step"]
+  E1 --> OBS
+  E2 --> OBS
+```
+
+<Callout variant="warning" title="Errors are observations, not crashes">
+If a tool throws, catch it and return the error as a normal observation the agent can read and respond
+to. An uncaught exception ends the run; an error-as-observation lets the agent retry, pick another
+tool, or report the failure sensibly.
+</Callout>
+
+## Mathematical foundations
+
+Tool selection is a classification decision, and its reliability is quantifiable. If the agent must
+pick the right tool at each of $n$ steps and selects correctly with probability $p$ per step
+(independently), the chance of an all-correct run is $p^{\,n}$. At $p=0.95$ and $n=10$,
+$0.95^{10}\approx 0.60$ — a 40% chance of at least one wrong pick over the task. Two levers raise $p^n$:
+increase $p$ (sharper, non-overlapping descriptions and input validation) and decrease $n$ (fewer
+steps, broader tools). This is the same compounding-reliability math that forces step budgets and
+guards in [[s3-m3-l2]]: per-step error rates multiply over a multi-step run, so small improvements in
+single-step tool-selection accuracy pay off exponentially across the loop.
+
+## Hands-on implementation
+
+A tiny tool registry plus a dispatcher that validates arguments, executes, catches errors as
+observations, and processes (truncates) large results — the exact guard layer a real agent wraps around
+its tools.
+
+<CodeTutorial
+  title="Safe tool dispatch with observation processing"
+  exerciseId="tool-dispatch"
+  language="python"
+  setup={`# No dependencies — a registry of tools with a validating, error-catching dispatcher.`}
+  starter={`def weather(city):
+    data = {"Paris": "12C clear", "Oslo": "3C snow"}
+    return data[city]   # raises KeyError on unknown city
+
+TOOLS = {
+    "weather": {"fn": weather, "args": ["city"]},
+}
+MAX_OBS = 40   # cap observation length (context budget)
+
+def dispatch(name, args):
+    # TODO:
+    #  1. if name not in TOOLS -> return "error: unknown tool " + name
+    #  2. if any required arg missing from args -> return an "error: missing arg ..." observation
+    #  3. try executing the tool; on exception return "error: " + message
+    #  4. on success, truncate the string result to MAX_OBS chars and return it
+    raise NotImplementedError
+
+print(dispatch("weather", {"city": "Paris"}))
+print(dispatch("weather", {"city": "Atlantis"}))   # KeyError -> error observation
+print(dispatch("weather", {}))                      # missing arg -> error observation
+print(dispatch("teleport", {"city": "Paris"}))      # unknown tool -> error observation`}
+  solution={`def weather(city):
+    data = {"Paris": "12C clear", "Oslo": "3C snow"}
+    return data[city]
+
+TOOLS = {
+    "weather": {"fn": weather, "args": ["city"]},
+}
+MAX_OBS = 40
+
+def dispatch(name, args):
+    if name not in TOOLS:
+        return "error: unknown tool " + name
+    spec = TOOLS[name]
+    missing = [a for a in spec["args"] if a not in args]
+    if missing:
+        return "error: missing arg " + ", ".join(missing)
+    try:
+        result = spec["fn"](**args)
+    except Exception as e:
+        return "error: " + type(e).__name__ + " " + str(e)
+    return str(result)[:MAX_OBS]   # process: cap length for the context budget
+
+print(dispatch("weather", {"city": "Paris"}))
+print(dispatch("weather", {"city": "Atlantis"}))
+print(dispatch("weather", {}))
+print(dispatch("teleport", {"city": "Paris"}))`}
+  expectedOutput={`12C clear
+error: KeyError 'Atlantis'
+error: missing arg city
+error: unknown tool teleport`}
+>
+Every path returns a clean string the agent can read as an observation: the success is truncated to the
+budget, and all three failure modes (bad value, missing argument, unknown tool) become error
+observations instead of crashes. The agent can now react — retry with a valid city, ask for the missing
+argument, or choose a different tool — because nothing threw.
+</CodeTutorial>
+
+## Real-world applications
+
+Every production agent has a dispatch layer like this: input validation, timeouts, error-as-observation,
+and result trimming sit between the model's chosen action and the real world. MCP ([[s6-m2-l1]])
+standardizes exactly this tool-interface layer across servers. When agents fail in the wild, the cause
+is usually here — an overlapping tool set that confuses selection, or a giant unprocessed observation
+that blows the context and derails reasoning — far more often than a flaw in the model itself.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="blog" title="Building effective agents" source="Anthropic" url="https://www.anthropic.com/engineering/building-effective-agents">
+    Includes concrete, hard-won advice on designing tool interfaces agents can actually use well.
+  </Resource>
+  <Resource kind="paper" title="Toolformer: Language Models Can Teach Themselves to Use Tools" source="Schick et al., 2023 (arXiv)" url="https://arxiv.org/abs/2302.04761">
+    Foundational work on when and which tool a model should invoke — the selection problem framed as
+    learning.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Write for the decider, not the implementer.", "What makes selection a coin flip?"]} solution={"Write descriptions for the model that is deciding, not for the engineer who built the tool: state when to use the tool AND when not to, ideally with a one-line trigger example ('Use for company-specific policy questions; do NOT use for general knowledge'). Keep the tool set small and non-overlapping, because two tools that could both plausibly apply turn selection into a coin flip; fewer, sharper tools select more reliably. Validate the model's arguments against the schema before executing and return a corrective error observation on mismatch. These matter because per-step selection accuracy compounds: over an n-step run the all-correct probability is roughly p^n, so raising single-step accuracy and reducing the number of steps both improve whole-task reliability exponentially."}>
+Give two concrete practices that improve an agent's tool-selection reliability, and explain (using the
+compounding argument) why single-step selection accuracy matters so much over a multi-step run.
+</Exercise>
+
+<Exercise kind="debugging" difficulty="medium" hints={["What happens to the loop if a tool throws?", "What happens to context if you append a 50KB blob?"]} solution={"Two failures: (1) An uncaught exception from a tool ends the whole agent run — a transient or recoverable error kills the task. Fix: catch exceptions in the dispatcher and return the error as a readable observation string so the agent can react (retry, pick another tool, or report). (2) Appending a huge raw result verbatim blows the context budget, buries the signal, and can derail or slow the next decision (and cost more). Fix: process observations before appending — truncate/select relevant fields, normalize to a consistent shape, or summarize large results so only the minimal sufficient information re-enters the loop."}>
+Describe two ways unprocessed tool handling breaks an agent (one about errors, one about large
+results) and the fix for each.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s3-m2-l3-quiz"
+  questions={[
+    {
+      prompt: "A good tool description primarily helps the model by:",
+      options: [
+        "Documenting the implementation for engineers",
+        "Telling it when to use the tool and when not to, so selection is reliable",
+        "Making the tool run faster",
+        "Reducing the model size",
+      ],
+      answer: 1,
+      explanation: "The description is the tool's interface to the model's reasoning — write it for the decider, with when/when-not guidance.",
+    },
+    {
+      prompt: "When a tool call throws an exception, the loop-friendly behavior is to:",
+      options: [
+        "Let the exception crash the run",
+        "Catch it and return the error as a normal observation the agent can read and react to",
+        "Silently ignore it and append nothing",
+        "Retry forever",
+      ],
+      answer: 1,
+      explanation: "Errors-as-observations let the agent recover (retry, switch tools, report) instead of the run dying.",
+    },
+    {
+      prompt: "Why process (truncate/normalize/summarize) a raw observation before appending it?",
+      options: [
+        "It makes the model deterministic",
+        "A huge or messy result wastes the context budget and can derail the next decision; the clean version is what the next step reasons over",
+        "It removes the need for tools",
+        "It increases the step budget",
+      ],
+      answer: 1,
+      explanation: "Whatever you append becomes the next input — keep the minimal sufficient, consistently-shaped information.",
+    },
+  ]}
+/>

@@ -1,0 +1,198 @@
+## Intuitive explanation
+
+A model's first attempt is often *almost* right. **Reflection** is the idea of giving the agent a
+second look at its own work: generate an answer, then critique it — "is this correct? what's wrong? how
+would I fix it?" — and revise based on that critique. It's the agent equivalent of proofreading, and it
+works because *evaluating* an answer is frequently easier than *producing* a perfect one on the first
+pass.
+
+Two flavors worth separating. **Self-refine** is a single agent critiquing and rewriting its own output
+in a loop. **Reflexion** goes further: after a failed *attempt at a task* (e.g. the tests didn't pass),
+the agent writes a natural-language lesson about what went wrong and carries that reflection into the
+next attempt — learning across tries without any weight updates. Both exploit the same asymmetry:
+feedback is cheaper than perfection.
+
+## Technical deep dive
+
+The reflection loop adds a **critic** step to generation:
+
+```mermaid
+flowchart TB
+  G["generate draft answer"] --> C["critique: find flaws vs. the goal/criteria"]
+  C --> D{"good enough?"}
+  D -->|no| R["revise using the critique"]
+  R --> C
+  D -->|yes| OUT["return answer"]
+```
+
+Design choices that decide whether reflection helps or just burns tokens:
+
+- **Grounded feedback beats vibes.** The most reliable critique comes from an *external* signal — test
+  results, a compiler error, a schema validator, a search that contradicts the draft. Pure
+  self-critique ("re-read and improve") helps on some tasks but can also entrench errors or hallucinate
+  problems. Prefer executable/verifiable feedback when the task allows it ([[s2-m3-l3]]).
+- **Separate the roles.** Prompt the critic *as a critic* (find faults against explicit criteria), not
+  as the same voice that just wrote the draft — the framing matters for how harshly it evaluates.
+- **Bound the loop.** Reflection has diminishing returns and rising cost; cap the number of revision
+  rounds and stop when the critique says "no substantive issues" or a check passes.
+
+**Where it pays off.** Tasks with a checkable notion of "correct" — code (run it), math (verify it),
+structured output (validate it), multi-constraint writing (check each constraint). Where there's no
+signal richer than the model's own taste, reflection helps less and can even hurt.
+
+<Callout variant="key" title="Reflection trades tokens for quality">
+Each round is extra model calls. It's worth it when the quality lift matters and — crucially — when the
+critique is grounded in a real signal. Always cap the rounds; the second revision rarely pays for
+itself, and unbounded reflection is a cost sink.
+</Callout>
+
+## Mathematical foundations
+
+Reflection is iterative improvement of a candidate. Let $x_0$ be the draft and $q(x)$ a quality score
+(from a verifier, tests, or a judge). Each round applies refine-then-evaluate:
+$$ x_{t+1} = \text{revise}\big(x_t,\; \text{critique}(x_t)\big), $$
+and we stop at the first $t$ with $q(x_t) \ge \tau$ or at a round cap $N$. Reflection helps precisely
+when revision is expected to improve quality, $\mathbb{E}[q(x_{t+1})] > q(x_t)$ — which holds when the
+critique carries real information about the gap to the target. When the critique is uninformed (no
+grounding), that inequality can fail and you spend tokens without gain. The expected cost is
+$\mathbb{E}[\text{rounds}]\times(c_{\text{gen}}+c_{\text{crit}})$, so the round cap $N$ directly bounds
+the cost of the technique.
+
+## Hands-on implementation
+
+A generate → critique → revise loop with a **grounded** check (does the output satisfy every required
+constraint?). The loop stops as soon as the check passes or the round cap is hit.
+
+<CodeTutorial
+  title="A reflection loop with grounded critique"
+  exerciseId="reflection-loop"
+  language="python"
+  setup={`# No dependencies — mock generate/critique; the CHECK is real (grounded).`}
+  starter={`# Goal: produce a list that includes every required keyword. The check is executable.
+REQUIRED = ["intro", "method", "results"]
+
+def check(draft):
+    missing = [k for k in REQUIRED if k not in draft]
+    return missing   # empty list means it passes
+
+# Mock generator: first draft is incomplete; each revision adds one missing item.
+def generate():
+    return ["intro"]
+def revise(draft, missing):
+    return draft + missing[:1]   # fix one issue per round
+
+def reflect(max_rounds=5):
+    draft = generate()
+    for rnd in range(max_rounds):
+        missing = check(draft)             # GROUNDED critique
+        if not missing:                    # good enough -> stop
+            return draft, rnd
+        # TODO: revise the draft using the critique (missing items), then loop.
+        raise NotImplementedError
+    return draft, max_rounds
+
+print(reflect())`}
+  solution={`REQUIRED = ["intro", "method", "results"]
+
+def check(draft):
+    return [k for k in REQUIRED if k not in draft]
+
+def generate():
+    return ["intro"]
+def revise(draft, missing):
+    return draft + missing[:1]
+
+def reflect(max_rounds=5):
+    draft = generate()
+    for rnd in range(max_rounds):
+        missing = check(draft)
+        if not missing:
+            return draft, rnd
+        draft = revise(draft, missing)     # apply the critique
+    return draft, max_rounds
+
+draft, rounds = reflect()
+print("final:", draft)
+print("rounds used:", rounds)`}
+  expectedOutput={`final: ['intro', 'method', 'results']
+rounds used: 2`}
+>
+The first draft has one of three required items; the grounded `check` reports exactly what's missing,
+and each revision fixes one issue. Two revision rounds bring it to passing, then the loop stops — it
+does not keep spending calls. Replace `check` with your real signal (tests, a validator, a judge) and
+`generate`/`revise` with model calls and this is production reflection.
+</CodeTutorial>
+
+## Real-world applications
+
+Coding agents reflect constantly: write code → run tests → read the failure → fix — the test output is
+the grounded critique, which is why coding is where reflection shines. Research and writing agents
+self-critique drafts against a rubric before returning them. Reflexion-style memory of past failures
+shows up in agents that retry a task and carry forward "last time I forgot to handle the empty case."
+The eval harness from [[s2-m3-l3]] is what tells you whether your reflection loop actually raises
+quality enough to justify the extra calls — measure it, don't assume it.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Reflexion: Language Agents with Verbal Reinforcement Learning" source="Shinn et al., 2023 (arXiv)" url="https://arxiv.org/abs/2303.11366">
+    Agents that reflect on failures in natural language and carry the lesson into the next attempt —
+    improvement without weight updates.
+  </Resource>
+  <Resource kind="paper" title="Self-Refine: Iterative Refinement with Self-Feedback" source="Madaan et al., 2023 (arXiv)" url="https://arxiv.org/abs/2303.17651">
+    A single model critiquing and revising its own output in a loop, with the tasks where it helps most.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["What makes a critique informative?", "Compare test output to 're-read and improve'."]} solution={"Grounded feedback is a critique derived from an external, verifiable signal — test results, a compiler/validator error, a search result that contradicts the draft, a numeric check. It beats pure self-critique ('re-read your answer and improve it') because it carries real information about the gap between the draft and the target, so revision is expected to actually raise quality (E[q(x_{t+1})] > q(x_t)). Pure self-critique relies on the model's own taste, which can entrench existing errors or hallucinate non-existent problems, so it helps on some tasks and can even hurt on others. Whenever the task has a checkable notion of correctness, prefer executable/verifiable feedback and reserve ungrounded self-critique for genuinely open-ended quality."}>
+Define grounded feedback in a reflection loop and explain why it tends to outperform pure
+self-critique.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Cost = rounds × (gen + critique).", "Why does quality plateau?"]} solution={"Reflection cost is E[rounds] × (c_gen + c_crit): every round is an extra generation plus an extra critique call, so cost grows linearly in the number of rounds. You cap the rounds (N) because quality improvement has diminishing returns — once the big flaws are fixed, later rounds correct little or nothing (E[q(x_{t+1})] − q(x_t) → 0), and ungrounded rounds can even reduce quality. So beyond a small N you pay full cost per round for near-zero gain. Practically, stop as soon as the grounded check passes or the critique reports no substantive issues, and enforce a hard round cap as a backstop so the loop can't run away on cost."}>
+Write the expected cost of a reflection loop in terms of rounds and per-call costs, and explain why you
+cap the number of rounds rather than reflecting until the model is fully satisfied.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s3-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "The core premise that makes reflection work is:",
+      options: [
+        "Bigger models never make mistakes",
+        "Evaluating/critiquing an answer is often easier than producing a perfect one on the first try",
+        "Reflection removes the need for tools",
+        "Lower temperature guarantees correctness",
+      ],
+      answer: 1,
+      explanation: "Generate → critique → revise exploits the asymmetry that feedback is cheaper than first-pass perfection.",
+    },
+    {
+      prompt: "Which critique signal is most reliable?",
+      options: [
+        "The model re-reading its own draft with no external check",
+        "A grounded signal — test results, a validator, a compiler error, a contradicting search",
+        "Raising max_tokens",
+        "Asking the user to guess",
+      ],
+      answer: 1,
+      explanation: "Grounded feedback carries real information about the gap to the target; pure self-critique can entrench or invent errors.",
+    },
+    {
+      prompt: "Why bound the number of reflection rounds?",
+      options: [
+        "To make outputs deterministic",
+        "Because quality gains diminish while cost grows linearly, so unbounded reflection is a cost sink",
+        "Because reflection can't use tools",
+        "To disable the critic",
+      ],
+      answer: 1,
+      explanation: "Cost ≈ rounds × (gen + critique) with diminishing returns; cap rounds and stop when a check passes.",
+    },
+  ]}
+/>

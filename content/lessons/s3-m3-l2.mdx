@@ -1,0 +1,204 @@
+## Intuitive explanation
+
+An agent is a loop the *model* controls ([[s3-m1-l1]]), which means the model can also fail to stop:
+repeat the same action forever, oscillate between two tools, chase a goal it can't reach, or quietly
+burn your budget. Reliability engineering for agents is mostly about **making the loop stop sensibly**
+— on success, on failure, or on a hard limit — and about **noticing when the agent is stuck** before
+it wastes more calls.
+
+The frame: the model is an unreliable decision-maker inside a loop *you* own, so the loop must have
+guardrails the model cannot override. A step budget, loop detection, and explicit success/failure
+criteria are to an agent what a timeout and circuit breaker are to a network call — not optional
+polish, but the difference between a toy and something you'd run unattended.
+
+## Technical deep dive
+
+**Budgets (the non-negotiable backstop).** Cap steps, tokens, wall-clock time, and dollar cost. When
+any limit trips, terminate and return the best partial result with a clear "stopped: budget" status.
+This guarantees halting even if every other mechanism fails ([[s3-m1-l2]]).
+
+**Loop / no-progress detection.** The common failure isn't an infinite computation — it's the agent
+taking the *same unproductive action* repeatedly. Detect it:
+
+- **Repeat detection** — hash recent (action, args) pairs; if an identical action recurs $m$ times,
+  intervene (nudge, switch strategy, or abort).
+- **No-progress detection** — track a progress signal (new information gained, distance to goal,
+  subgoals completed). If it stalls for several steps, break out.
+
+**Termination criteria — three honest outcomes.** Define all three up front, not just success:
+
+- **Success** — a *verifiable* condition: tests pass, output validates against schema, a checker
+  accepts. Prefer grounded checks ([[s3-m2-l2]]) over the model asserting "done."
+- **Failure** — give up gracefully when the goal is unreachable (a required tool keeps erroring,
+  repeated loops) and report *why*.
+- **Budget** — the hard limit above.
+
+```mermaid
+flowchart TB
+  S["step"] --> B{"budget left?"}
+  B -->|no| STOP["terminate: budget — return partial"]
+  B -->|yes| A["take action"]
+  A --> R{"repeated / no progress?"}
+  R -->|yes| STOP2["terminate: stuck — report failure"]
+  R -->|no| G{"success check passes?"}
+  G -->|yes| DONE["terminate: success"]
+  G -->|no| S
+```
+
+<Callout variant="warning" title="Never trust the model's 'I'm done'">
+A model declaring success is a claim, not a verification. Where a real check exists — tests, a
+validator, a verifier — gate termination on *that*. Reserve the model's self-report for tasks with no
+checkable signal, and even then keep the budget as a backstop.
+</Callout>
+
+## Mathematical foundations
+
+Why guards aren't optional: per-step failure risk **compounds**. If each step independently succeeds
+with probability $p$, a task needing $n$ correct steps succeeds with probability $p^{\,n}$, which
+decays geometrically — at $p=0.9$, $n=10$ gives $0.9^{10}\approx 0.35$. Two consequences. First, cutting
+$n$ (fewer steps, decomposition [[s3-m3-l1]]) and raising $p$ (better tools/selection [[s3-m2-l3]]) both
+help *exponentially*. Second, the expected cost of an *unguarded* stuck loop is unbounded:
+$\mathbb{E}[\text{cost}] = \mathbb{E}[T]\cdot c_{\text{step}}$ and without a cap $\mathbb{E}[T]$ can
+diverge. A step budget $T_{\max}$ bounds it hard at $T_{\max}\cdot c_{\text{step}}$ regardless of model
+behavior — turning a possibly-infinite expected cost into a known worst case.
+
+## Hands-on implementation
+
+A reliable agent runner with all three termination paths and repeat-loop detection — the guard layer
+you wrap around any policy so it can never run away.
+
+<CodeTutorial
+  title="A guarded agent runner: budget, loop detection, termination"
+  exerciseId="agent-guards"
+  language="python"
+  setup={`# No dependencies — a mock policy that would loop forever without guards.`}
+  starter={`def run_guarded(goal, policy, success_check, max_steps=10, repeat_limit=3):
+    trace, recent = [], []
+    for step in range(max_steps):
+        action = policy(trace)
+
+        # loop detection: same action repeated too many times in a row
+        recent.append(action)
+        recent = recent[-repeat_limit:]
+        if len(recent) == repeat_limit and len(set(recent)) == 1:
+            return {"status": "failure: stuck in a loop", "steps": step}
+
+        # TODO:
+        #  - append action to trace
+        #  - if success_check(trace) is True -> return {"status": "success", "steps": step+1}
+        raise NotImplementedError
+    return {"status": "stopped: budget exhausted", "steps": max_steps}
+
+# A broken policy: always repeats the same action, never making progress.
+def stuck_policy(trace):
+    return "search:same query"
+
+print(run_guarded("x", stuck_policy, lambda t: False))`}
+  solution={`def run_guarded(goal, policy, success_check, max_steps=10, repeat_limit=3):
+    trace, recent = [], []
+    for step in range(max_steps):
+        action = policy(trace)
+
+        recent.append(action)
+        recent = recent[-repeat_limit:]
+        if len(recent) == repeat_limit and len(set(recent)) == 1:
+            return {"status": "failure: stuck in a loop", "steps": step}
+
+        trace.append(action)
+        if success_check(trace):
+            return {"status": "success", "steps": step + 1}
+    return {"status": "stopped: budget exhausted", "steps": max_steps}
+
+def stuck_policy(trace):
+    return "search:same query"
+
+# repeats the same action -> loop detector trips at the 3rd identical action
+print(run_guarded("x", stuck_policy, lambda t: False))
+
+# a progressing policy that finishes: succeeds once the trace reaches 2 distinct steps
+def good_policy(trace):
+    return "step:" + str(len(trace))
+print(run_guarded("x", good_policy, lambda t: len(t) >= 2))`}
+  expectedOutput={`{'status': 'failure: stuck in a loop', 'steps': 2}`}
+>
+The broken policy repeats one action; the loop detector catches the third identical action and
+terminates with a failure status instead of running to the budget. The second (progressing) policy
+reaches its success check and returns "success" — and either way the step budget is the hard backstop
+that guarantees the function always returns. Those three exits — success, stuck-failure, budget — are
+exactly the terminations every production agent needs.
+</CodeTutorial>
+
+## Real-world applications
+
+Every serious agent framework ships these guards: `max_iterations` / recursion limits (LangGraph,
+LangChain), cost and token ceilings, and loop/recursion detection. Production agents log *why* a run
+terminated (success vs. budget vs. stuck) because that breakdown is the single most useful reliability
+metric — a spike in "budget" terminations means tasks are too hard or tools too weak. Stage 9's
+evaluation framework ([[s9-m1-l1]]) and Stage 10's production monitoring ([[s10-m1-l1]]) both build on
+the termination signals defined here, and multi-agent systems ([[s7-m2-l1]]) need them per agent to
+stop cascading failures.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="LangGraph: recursion limit & controlling the loop" source="LangChain" url="https://langchain-ai.github.io/langgraph/">
+    How a production framework exposes step/recursion limits and stop conditions on the agent loop.
+  </Resource>
+  <Resource kind="blog" title="Building effective agents" source="Anthropic" url="https://www.anthropic.com/engineering/building-effective-agents">
+    Stresses guardrails, stopping conditions, and keeping humans in the loop for agents run at scale.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="math" difficulty="medium" required={true} hints={["Per-step success p, n steps, independent.", "Why does a budget bound expected cost?"]} solution={"If each step independently succeeds with probability p and the task needs n correct steps, whole-task success is p^n, which decays geometrically in n (e.g. 0.9^10 ≈ 0.35). So reliability is hurt exponentially by long horizons, and both reducing n (fewer steps / decomposition) and raising p (better tools and selection) help exponentially. Separately, an unguarded stuck loop has expected cost E[T]·c_step, and without a cap E[T] can diverge (the model may never stop). A step budget T_max bounds the worst-case cost hard at T_max·c_step regardless of model behavior, converting a possibly-infinite expected cost into a known maximum — which is why the budget is a non-negotiable backstop."}>
+Given per-step success probability $p$ over $n$ steps, write the whole-task success probability and
+explain what it implies for horizon length. Then explain why a step budget bounds the cost of a stuck
+loop.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["Is 'done' a claim or a verification?", "Name all three exits."]} solution={"The three termination outcomes an agent should define up front are: (1) Success — gated on a verifiable condition (tests pass, output validates, a checker accepts), not the model merely asserting it is done; (2) Failure — giving up gracefully and reporting why when the goal is unreachable (a required tool keeps erroring, repeated unproductive loops); (3) Budget — a hard cap on steps/tokens/time/cost that guarantees halting. You should not simply trust the model's 'I'm done' because that is a claim, not a verification: the model can hallucinate completion or stop prematurely. Where a grounded check exists, gate success on that check; reserve the self-report only for tasks with no checkable signal, and always keep the budget as the backstop."}>
+Name the three termination outcomes every agent should define, and explain why you shouldn't terminate
+on the model simply declaring it is done.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s3-m3-l2-quiz"
+  questions={[
+    {
+      prompt: "The guaranteed-halting backstop in an agent loop is:",
+      options: [
+        "A larger model",
+        "A hard budget on steps/tokens/time/cost that terminates the loop when tripped",
+        "Lower temperature",
+        "A longer system prompt",
+      ],
+      answer: 1,
+      explanation: "Budgets bound worst-case cost at T_max·c_step and guarantee the loop stops even if every other mechanism fails.",
+    },
+    {
+      prompt: "The most common 'infinite loop' failure in practice is:",
+      options: [
+        "The model computing forever on one step",
+        "The agent repeating the same unproductive action because it isn't detected as no-progress",
+        "The tokenizer stalling",
+        "Too few tools",
+      ],
+      answer: 1,
+      explanation: "Repeat/no-progress detection (hashing recent actions, tracking a progress signal) catches the real failure mode.",
+    },
+    {
+      prompt: "Terminating on 'success' should ideally be gated on:",
+      options: [
+        "The model saying it is done",
+        "A verifiable check — tests pass, schema validates, a verifier accepts",
+        "Reaching exactly 10 steps",
+        "The temperature hitting zero",
+      ],
+      answer: 1,
+      explanation: "A model's 'done' is a claim, not a verification; gate success on a grounded check whenever one exists.",
+    },
+  ]}
+/>
