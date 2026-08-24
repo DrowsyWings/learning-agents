@@ -1,0 +1,225 @@
+## Intuitive explanation
+
+Two more framework families, each with a sharp focus:
+
+- **OpenAI Agents SDK** and **Pydantic AI** are **typed-agent** frameworks. Their bet: an agent's inputs
+  and especially its *outputs* should be **validated against a declared type**, so you get structured,
+  schema-checked results instead of hoping the model returns well-formed text. Pydantic AI builds on
+  Python type hints and Pydantic models ([[s2-m2-l2]] structured outputs made ergonomic); the OpenAI
+  Agents SDK offers a lightweight agents-with-tools-and-handoffs runtime in the same typed spirit.
+- **LlamaIndex** is a **data-centric** framework. Its focus is everything upstream of generation:
+  ingesting, chunking, indexing, and retrieving over your data ([[s5-m3-l1]] RAG). If your problem is
+  "answer questions over a big pile of documents," LlamaIndex is built end-to-end for exactly that.
+
+The theme of this stage holds: these frameworks package primitives you already understand — structured
+output + validation, tool loops, retrieval pipelines — behind ergonomic, specialized APIs. Choosing one
+is mostly about *what your problem is mostly about*: typed reliability, or data.
+
+## Technical deep dive
+
+**Typed agents (Pydantic AI / OpenAI Agents SDK).** You declare an output type (a Pydantic model or
+dataclass); the framework prompts the model, then **validates** the response against the type. On a
+validation failure it can feed the error back and **retry** until the output conforms — the
+validate-and-repair loop of [[s2-m2-l2]], automated. Benefits: type safety downstream (your code
+receives a real typed object, not a string to parse), fewer "the model returned slightly-wrong JSON"
+bugs, and self-documenting agent interfaces. Both also support tools and multi-step runs; the
+distinguishing value is the typed contract.
+
+**Data-centric (LlamaIndex).** Optimized for the retrieval half of RAG ([[s5-m2-l1]], [[s5-m3-l1]]):
+rich document loaders, chunking/node parsing, many index types (vector, keyword, tree, knowledge-graph),
+query engines with built-in reranking and response synthesis, and agentic retrieval ([[s5-m3-l2]]). You
+reach for it when the *data pipeline* is the hard part, not the agent loop.
+
+```mermaid
+flowchart LR
+  subgraph Typed["typed agent"]
+    P["prompt"] --> M["model output"]
+    M --> V{"validate vs declared type"}
+    V -->|fail| M
+    V -->|ok| O["typed object"]
+  end
+  subgraph Data["LlamaIndex"]
+    D["documents"] --> N["load + chunk + index"]
+    N --> QE["query engine (retrieve + rerank + synthesize)"]
+  end
+```
+
+<Callout variant="key" title="Choose the framework by where your difficulty lives">
+If your hard problem is <em>reliable structured output and typed interfaces</em>, a typed-agent
+framework (Pydantic AI / OpenAI Agents SDK) earns its keep. If it's <em>getting the right data in front
+of the model</em>, LlamaIndex does. If it's <em>complex stateful control flow</em>, LangGraph
+([[s8-m1-l1]]). Match the tool to the shape of the difficulty, not to hype.
+</Callout>
+
+## Mathematical foundations
+
+The typed-agent retry loop has the same reliability structure as every validate-and-repair loop
+([[s2-m2-l2]], [[s6-m1-l2]]). If the model emits a schema-conforming output with probability $p$ per
+attempt, then with up to $r$ retries the probability of eventually getting a valid typed object is
+$$ 1-(1-p)^{\,r+1}, $$
+rising fast in $r$ (e.g. $p=0.7,\,r=2\Rightarrow 1-0.3^3=0.973$). Two caveats carry over: this assumes
+attempts are roughly independent (a persistently malformed response pattern won't be fixed by blind
+retries — feeding the validation error back is what *raises* $p$ on the next try), and each retry costs
+another generation, so you bound $r$. For LlamaIndex, the governing quantity is the retrieval recall of
+[[s5-m3-l1]]: answer quality is bounded by $P(\text{relevant chunk}\in\text{top-}k)$, which is why a
+data framework's indexing/reranking quality — not its agent features — is what determines results.
+
+## Hands-on implementation
+
+A stand-in mirroring Pydantic AI's typed-output model: declare an output type, and the framework
+validates the agent's result against it, retrying with the error fed back until it conforms. The first
+attempt returns a malformed object; the second — informed by the feedback — is valid.
+
+<CodeTutorial
+  title="A typed agent with output validation + repair (Pydantic-AI-style)"
+  exerciseId="typed-agent"
+  language="python"
+  setup={`# No dependencies — a stand-in mirroring Pydantic AI's declare-type-then-validate loop.`}
+  starter={`SCHEMA = {"city": str, "temp_c": (int, float)}   # the declared output type
+
+def validate(obj, schema):
+    # TODO: for each (field, type) in schema:
+    #   if field missing -> return "missing field: <field>"
+    #   if present but isinstance check fails -> return "field <field> wrong type"
+    # return None if valid.
+    raise NotImplementedError
+
+class TypedAgent:
+    """Attempt 1 returns temp as a string (invalid); attempt 2 returns a valid int."""
+    def __init__(self): self.attempt = 0
+    def run(self, prompt, feedback=None):
+        self.attempt += 1
+        if self.attempt == 1:
+            return {"city": "Oslo", "temp_c": "cold"}
+        return {"city": "Oslo", "temp_c": 3}
+
+def run_typed(agent, prompt, max_retries=2):
+    feedback = None
+    for i in range(max_retries + 1):
+        out = agent.run(prompt, feedback)
+        err = validate(out, SCHEMA)
+        if err is None:
+            return out, i + 1
+        feedback = err                 # feed the validation error back for the retry
+    return None, max_retries + 1
+
+result, attempts = run_typed(TypedAgent(), "weather in Oslo")
+print("validated output:", result)
+print("attempts:", attempts)`}
+  solution={`SCHEMA = {"city": str, "temp_c": (int, float)}
+
+def validate(obj, schema):
+    for field, typ in schema.items():
+        if field not in obj:
+            return "missing field: " + field
+        if not isinstance(obj[field], typ):
+            return "field " + field + " wrong type"
+    return None
+
+class TypedAgent:
+    def __init__(self): self.attempt = 0
+    def run(self, prompt, feedback=None):
+        self.attempt += 1
+        if self.attempt == 1:
+            return {"city": "Oslo", "temp_c": "cold"}
+        return {"city": "Oslo", "temp_c": 3}
+
+def run_typed(agent, prompt, max_retries=2):
+    feedback = None
+    for i in range(max_retries + 1):
+        out = agent.run(prompt, feedback)
+        err = validate(out, SCHEMA)
+        if err is None:
+            return out, i + 1
+        feedback = err
+    return None, max_retries + 1
+
+result, attempts = run_typed(TypedAgent(), "weather in Oslo")
+print("validated output:", result)
+print("attempts:", attempts)`}
+  expectedOutput={`validated output: {'city': 'Oslo', 'temp_c': 3}
+attempts: 2`}
+>
+The first attempt fails validation (`temp_c` is a string); the framework feeds the error back and the
+second attempt conforms, so your code receives a guaranteed-typed object — never an unparsed string.
+That declare-type-then-validate-and-repair loop is exactly what Pydantic AI and the OpenAI Agents SDK
+automate (with real Pydantic models and provider calls), turning [[s2-m2-l2]]'s structured-output
+discipline into a framework feature.
+</CodeTutorial>
+
+## Real-world applications
+
+Typed-agent frameworks shine in production backends where an agent's output feeds other code: the
+downstream system needs a validated object with known fields, and Pydantic AI / the OpenAI Agents SDK
+give exactly that plus tools and handoffs. LlamaIndex powers document-QA and knowledge-base products
+where the win is in ingestion and retrieval quality, not agent control flow. Many real systems combine
+them — LlamaIndex for retrieval, a typed-agent layer for the response contract, LangGraph for complex
+orchestration — because each targets a different axis of difficulty. Picking well requires naming where
+*your* difficulty actually lives, which is the judgment this whole stage is about.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Pydantic AI documentation" source="Pydantic" url="https://ai.pydantic.dev/">
+    Typed agents built on Python type hints and Pydantic models — declared output types, validation, and
+    tools.
+  </Resource>
+  <Resource kind="docs" title="LlamaIndex documentation" source="LlamaIndex" url="https://docs.llamaindex.ai/en/stable/">
+    The data framework for LLMs: loaders, indexes, query engines, and retrieval — the RAG pipeline,
+    productionized.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Typed reliability vs. data pipeline vs. control flow.", "Where is the hard part?"]} solution={"Match the framework to where the difficulty lives. Pydantic AI / OpenAI Agents SDK (typed agents): choose when the hard part is reliable structured output and typed interfaces — your agent's result feeds other code that needs a validated object with known fields, and you want the declare-type-then-validate-and-repair loop automated. LlamaIndex (data-centric): choose when the hard part is the data pipeline — ingesting, chunking, indexing, and retrieving over a large document collection (document-QA / knowledge bases), where answer quality is dominated by retrieval recall, not agent control flow. LangGraph (graph orchestration): choose when the hard part is complex, stateful control flow — branching, cycles, checkpointing/resume, human-in-the-loop — that benefits from an explicit, persistable graph. The deciding question is 'what is my problem mostly about?': typed reliability, data/retrieval, or control flow. Real systems often combine them (LlamaIndex for retrieval + a typed-agent response contract + LangGraph orchestration), each targeting a different axis of difficulty — so you match the tool to the shape of the difficulty rather than to hype."}>
+You're choosing among Pydantic AI, LlamaIndex, and LangGraph. State what kind of problem each is best
+for and the single question you ask to decide.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Valid output w.p. p; r retries → 1−(1−p)^(r+1).", "What actually raises p on the next try?"]} solution={"If the model emits a schema-conforming (valid) output with probability p per attempt and attempts are roughly independent, then with up to r retries the probability of eventually getting a valid typed object is 1−(1−p)^(r+1) (it fails only if all r+1 attempts fail). For p=0.7, r=2 that's 1−0.3^3 = 1−0.027 = 0.973. Two caveats: (1) blind independent retries help only for transient/stochastic malformations — a persistently malformed response pattern won't be fixed by retrying the same prompt; what actually RAISES p on the next attempt is feeding the specific validation error back so the model can correct that mistake (making the next attempt conditioned on the error, not an independent re-roll). (2) Each retry costs another generation (cost ≈ attempts · c_gen), so you bound r rather than retrying indefinitely. So the typed-agent loop is the validate-and-repair pattern of s2-m2-l2 automated, with the error-feedback being the key to high effective success and a retry cap controlling cost."}>
+A typed agent emits a valid output with probability $p$ per attempt. Give the success probability with
+$r$ retries, evaluate it for $p=0.7,\,r=2$, and explain what actually raises $p$ on the retry (and the
+cost caveat).
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s8-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "The distinguishing value of Pydantic AI / OpenAI Agents SDK is:",
+      options: [
+        "The largest context window",
+        "Typed, schema-validated outputs (declare a type; validate and repair until the result conforms)",
+        "Built-in vector databases",
+        "Removing the need for prompts",
+      ],
+      answer: 1,
+      explanation: "Your code receives a real typed object, not a string to parse — the structured-output discipline, automated.",
+    },
+    {
+      prompt: "LlamaIndex is best described as:",
+      options: [
+        "A graph orchestration engine",
+        "A data-centric framework for ingesting, indexing, and retrieving over your data (the RAG pipeline)",
+        "A typed-output validator",
+        "A model provider",
+      ],
+      answer: 1,
+      explanation: "Its focus is everything upstream of generation; reach for it when the data pipeline is the hard part.",
+    },
+    {
+      prompt: "What actually raises the success probability on a typed agent's retry?",
+      options: [
+        "Blindly re-running the identical prompt",
+        "Feeding the specific validation error back so the next attempt corrects that mistake",
+        "Increasing the temperature",
+        "Using a smaller model",
+      ],
+      answer: 1,
+      explanation: "Independent re-rolls only help transient errors; the error feedback conditions the retry to fix the real problem.",
+    },
+  ]}
+/>

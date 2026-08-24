@@ -1,0 +1,220 @@
+## Intuitive explanation
+
+LangGraph ([[s8-m1-l1]]) gives you low-level control via a graph. **CrewAI** and **AutoGen** make a
+different bet: raise the abstraction to *teams of role-playing agents*, so you describe *who* is on the
+team and *what* they do, and the framework handles the coordination you built by hand in Stage 7.
+
+- **CrewAI** models a **crew**: agents with a `role`, a `goal`, and a `backstory`, plus `tasks` assigned
+  to them, executed in a process (sequential or hierarchical). You think in org-chart terms — "a
+  researcher, a writer, an editor, run in order." It's opinionated and fast to stand up.
+- **AutoGen** (Microsoft) models **conversation**: agents *talk to each other* in a chat to solve a
+  problem, often with a user-proxy agent and an orchestrator deciding who speaks next. It's flexible and
+  conversation-centric, well suited to dynamic, back-and-forth collaboration.
+
+Both encode the supervisor/worker and debate patterns ([[s7-m1-l2]], [[s7-m2-l1]]) as first-class
+concepts — the trade is convenience for control and some lock-in.
+
+## Technical deep dive
+
+**CrewAI's model** (declarative teams):
+
+- **Agent** = role + goal + backstory + tools. The persona shapes behavior.
+- **Task** = a unit of work with a description and an assigned agent; tasks can depend on earlier tasks'
+  outputs (the hand-off of [[s7-m1-l1]]).
+- **Process** = `sequential` (tasks in order, output flowing forward) or `hierarchical` (a manager agent
+  delegates — the supervisor pattern of [[s7-m1-l2]]).
+
+**AutoGen's model** (conversational):
+
+- **ConversableAgent**s exchange messages; a **GroupChat** + manager decides turn-taking.
+- Human-in-the-loop is first-class via a user-proxy agent.
+- Collaboration is emergent from the dialogue rather than a fixed task list — closer to debate/dynamic
+  orchestration ([[s7-m2-l1]]).
+
+```mermaid
+flowchart TB
+  subgraph CrewAI["CrewAI: declarative crew"]
+    T1["Task 1 → researcher"] --> T2["Task 2 → writer"] --> T3["Task 3 → editor"]
+  end
+  subgraph AutoGen["AutoGen: conversation"]
+    M["GroupChat manager (who speaks next?)"] --- A1["agent A"]
+    M --- A2["agent B"]
+    M --- UP["user-proxy (human)"]
+  end
+```
+
+**Lock-in and limits.** Both save enormous boilerplate for their happy path (role-teams / agent chats),
+but: your logic is now expressed in *their* abstractions, so escaping a limitation can mean fighting the
+framework; conversational systems can be hard to make deterministic or bound in cost
+([[s3-m3-l2]], [[s7-m2-l2]]); and debugging emergent multi-agent chat is exactly the tracing problem of
+[[s7-m2-l2]]. The mitigation is the same as always: know what the framework is doing underneath so you
+can drop down when needed.
+
+<Callout variant="key" title="Pick the abstraction that matches your mental model">
+If your problem is naturally an <em>assembly line of roles</em>, CrewAI's crew/task model fits like a
+glove. If it's a <em>dynamic conversation</em> among collaborators (with a human in the loop), AutoGen's
+chat model fits better. Choosing the framework whose abstraction matches the problem beats bending a
+problem to fit a framework.
+</Callout>
+
+## Mathematical foundations
+
+These frameworks don't change the underlying cost/reliability math — they *inherit* it, which is the
+point of knowing it. A CrewAI sequential crew of $k$ tasks is the $k$-stage pipeline of [[s7-m1-l2]]:
+end-to-end success $\approx p^{\,k}$ without recovery, and a fault at task $i$ cascades to the
+$k-i+1$ downstream tasks ([[s7-m2-l2]]) — so you still add boundary validation and retries, now
+configured through the framework rather than coded by hand. An AutoGen group chat of $k$ agents has the
+$\binom{k}{2}=O(k^2)$ communication-channel growth of [[s7-m1-l1]], and because turn-taking is
+model-decided, the number of turns $T$ is a random variable whose expectation sets cost
+$\mathbb{E}[T]\cdot c_{\text{turn}}$ — which is why you *must* cap rounds/turns in config. The framework
+hands you the levers (max turns, process type, validators); the equations deciding whether a run is
+cheap and reliable are the ones you already learned.
+
+## Hands-on implementation
+
+A stand-in mirroring CrewAI's role/task model: agents with roles, tasks run sequentially, each task's
+output handed to the next. The declarative "who does what, in what order" shape is the whole idea.
+
+<CodeTutorial
+  title="A role-based crew with sequential tasks (CrewAI-style)"
+  exerciseId="role-crew"
+  language="python"
+  setup={`# No dependencies — a stand-in mirroring CrewAI's agent/task/sequential-process model.`}
+  starter={`class Agent:
+    def __init__(self, role, run): self.role = role; self.run = run
+class Task:
+    def __init__(self, desc, agent): self.desc = desc; self.agent = agent
+class Crew:
+    def __init__(self, tasks): self.tasks = tasks
+    def kickoff(self, context=""):
+        log = []
+        # TODO: run each task's agent on (task.desc, context); record
+        #   "<role> -> <output>" in log; pass each output forward as the next context.
+        # Return (final_context, log).
+        raise NotImplementedError
+
+researcher = Agent("researcher", lambda desc, ctx: "sources on " + desc)
+writer     = Agent("writer",     lambda desc, ctx: "draft using [" + ctx + "]")
+editor     = Agent("editor",     lambda desc, ctx: "polished: " + ctx)
+
+crew = Crew([
+    Task("agent memory", researcher),
+    Task("write article", writer),
+    Task("final pass", editor),
+])
+final, log = crew.kickoff()
+for line in log:
+    print(line)
+print("FINAL:", final)`}
+  solution={`class Agent:
+    def __init__(self, role, run): self.role = role; self.run = run
+class Task:
+    def __init__(self, desc, agent): self.desc = desc; self.agent = agent
+class Crew:
+    def __init__(self, tasks): self.tasks = tasks
+    def kickoff(self, context=""):
+        log = []
+        for t in self.tasks:
+            out = t.agent.run(t.desc, context)
+            log.append(t.agent.role + " -> " + out)
+            context = out
+        return context, log
+
+researcher = Agent("researcher", lambda desc, ctx: "sources on " + desc)
+writer     = Agent("writer",     lambda desc, ctx: "draft using [" + ctx + "]")
+editor     = Agent("editor",     lambda desc, ctx: "polished: " + ctx)
+
+crew = Crew([
+    Task("agent memory", researcher),
+    Task("write article", writer),
+    Task("final pass", editor),
+])
+final, log = crew.kickoff()
+for line in log:
+    print(line)
+print("FINAL:", final)`}
+  expectedOutput={`researcher -> sources on agent memory
+writer -> draft using [sources on agent memory]
+editor -> polished: draft using [sources on agent memory]
+FINAL: polished: draft using [sources on agent memory]`}
+>
+Three role-agents run as a sequential crew, each building on the previous output — a declarative
+assembly line. This is the $k$-stage pipeline of [[s7-m1-l2]] with nicer ergonomics: CrewAI adds real
+LLM agents, tools, and a hierarchical process option, but the role/task/hand-off structure is exactly
+this. AutoGen would instead let these three <em>converse</em> until done, with a manager picking who
+speaks.
+</CodeTutorial>
+
+## Real-world applications
+
+CrewAI is popular for quickly standing up role-based pipelines — content generation, research-then
+-write workflows, analyst crews — where an org-chart mental model fits. AutoGen suits dynamic,
+conversational problem-solving and research prototypes, and its human-in-the-loop proxy makes it handy
+for assisted workflows. In practice teams often prototype in one of these for speed, then — when they
+hit a limit the abstraction fights — either configure around it or drop to LangGraph/raw code for the
+critical path. That judgment is only possible because you understand the Stage 7 patterns these
+frameworks package.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="CrewAI documentation" source="CrewAI" url="https://docs.crewai.com/">
+    The crew/agent/task/process model — roles, goals, sequential vs. hierarchical execution.
+  </Resource>
+  <Resource kind="paper" title="AutoGen: Enabling Next-Gen LLM Applications via Multi-Agent Conversation" source="Wu et al., 2023 (arXiv)" url="https://arxiv.org/abs/2308.08155">
+    The conversational multi-agent model: conversable agents, group chat, and a human-in-the-loop proxy.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Declarative roles/tasks vs emergent conversation.", "Which pattern does each package?"]} solution={"CrewAI uses a declarative team model: you define Agents (role + goal + backstory + tools) and Tasks assigned to them, executed in a Process that is sequential (tasks in a fixed order, output flowing forward) or hierarchical (a manager agent delegates). You think in org-chart terms, and it directly packages the supervisor/worker pipeline pattern (s7-m1-l2). AutoGen uses a conversational model: ConversableAgents exchange messages in a GroupChat with a manager deciding turn-taking, often with a user-proxy agent for human-in-the-loop; collaboration is emergent from dialogue rather than a fixed task list, packaging the debate/dynamic-orchestration patterns (s7-m2-l1). Choose by matching the abstraction to your problem's natural shape: use CrewAI when the task is an assembly line of roles with a knowable order; use AutoGen when it's a dynamic, back-and-forth conversation among collaborators (especially with a human in the loop). Matching the framework's abstraction to your mental model beats bending the problem to fit a framework."}>
+Contrast CrewAI's and AutoGen's core models (declarative roles/tasks vs. emergent conversation), and
+give the rule for choosing between them.
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="medium" hints={["The frameworks inherit Stage 7 math.", "What must you cap, and why?"]} solution={"These frameworks don't change the underlying cost/reliability math; they inherit it. A CrewAI sequential crew of k tasks is the k-stage pipeline: end-to-end success ≈ p^k without recovery, and a fault at task i cascades to the k−i+1 downstream tasks (s7-m2-l2) — so you still need boundary validation and retries, now set via framework config. An AutoGen group chat has O(k^2) communication-channel growth and, because turn-taking is model-decided, the number of turns T is a random variable, so cost is E[T]·c_turn and can run away. Therefore you MUST cap the number of rounds/turns (and set budgets/validators) in configuration — exactly the termination guards of s3-m3-l2 — or a conversational system can loop and burn unbounded cost. Knowing the equations matters because the framework only hands you the levers (max turns, process type, validators); whether a run is cheap and reliable is still governed by the Stage 7/Stage 3 math you learned."}>
+Explain why CrewAI and AutoGen don't change the Stage 7 cost/reliability math, and what you must
+configure in a conversational (AutoGen) system to keep cost bounded.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s8-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "CrewAI's core abstraction is:",
+      options: [
+        "A graph of nodes and edges",
+        "A crew of role-based agents with assigned tasks run in a sequential or hierarchical process",
+        "A single conversational agent",
+        "A vector index",
+      ],
+      answer: 1,
+      explanation: "Agents have role/goal/backstory; tasks are assigned and executed as a pipeline or via a manager (supervisor pattern).",
+    },
+    {
+      prompt: "AutoGen models multi-agent work primarily as:",
+      options: [
+        "A fixed sequential task list",
+        "A conversation among agents (group chat + manager), with first-class human-in-the-loop",
+        "A single LLM call",
+        "A SQL query",
+      ],
+      answer: 1,
+      explanation: "Collaboration is emergent from dialogue; a manager picks who speaks — closer to debate/dynamic orchestration.",
+    },
+    {
+      prompt: "In an AutoGen group chat you MUST cap the number of turns because:",
+      options: [
+        "The model gets smaller otherwise",
+        "Turn-taking is model-decided, so the number of turns T is unbounded and cost = E[T]·c_turn can run away",
+        "Conversations are always deterministic",
+        "It improves embeddings",
+      ],
+      answer: 1,
+      explanation: "The Stage 3 termination guards apply: without a turn/round cap, a conversational system can loop and burn cost.",
+    },
+  ]}
+/>

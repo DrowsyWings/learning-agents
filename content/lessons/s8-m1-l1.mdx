@@ -1,0 +1,227 @@
+## Intuitive explanation
+
+You've built agents from scratch: the loop ([[s3-m1-l2]]), tool calling ([[s2-m2-l3]]), planning
+([[s4-m3-l1]]), memory ([[s5-m1-l1]]), multi-agent coordination ([[s7-m1-l2]]). That was deliberate —
+**you should understand the machinery before reaching for a framework**, so you can tell when the
+framework helps and when it's in your way. Now we look at the ecosystem, starting with the most widely
+used: **LangChain** (a toolkit of building blocks — model wrappers, prompt templates, retrievers, tool
+adapters) and **LangGraph** (its agent-orchestration layer, where you build agents as **graphs** of
+nodes and edges over a shared state).
+
+The key realization: LangGraph isn't magic — it's the exact loop you already wrote, given a standard
+shape. A **node** is a function that transforms the shared **state**; an **edge** decides the next node;
+a **conditional edge** branches on the state. "Run the agent" means "walk the graph, threading state,
+until you hit END." Once you see that the graph *is* $s_{t+1}=f(s_t)$ ([[s3-m1-l2]]) drawn as a diagram,
+the framework stops being mysterious and becomes a tool you can judge.
+
+## Technical deep dive
+
+**LangChain's building blocks** are mostly convenience over things you've built: a uniform interface
+across model providers ([[s2-m1-l1]]), prompt templates, output parsers ([[s2-m2-l2]]), retriever
+abstractions over vector stores ([[s5-m2-l1]]), and tool wrappers ([[s6-m1-l1]]). Useful glue; not an
+execution model.
+
+**LangGraph** is the execution model, and it maps one-to-one onto your from-scratch agent:
+
+| LangGraph concept | What you built from scratch |
+|---|---|
+| `StateGraph` + a state schema | the agent's state object ([[s3-m1-l2]]) |
+| node | one "think/act" step (a function on state) |
+| edge | the next-step transition |
+| conditional edge | your branching / termination logic ([[s3-m3-l2]]) |
+| `END` | the loop's stop condition |
+| checkpointer | persisting state across steps/sessions ([[s5-m1-l2]]) |
+
+```mermaid
+flowchart TB
+  S["entry"] --> P["node: plan (transform state)"]
+  P --> R["node: search"]
+  R --> C{"conditional edge:<br/>found?"}
+  C -->|no| R
+  C -->|yes| A["node: answer"]
+  A --> E["END"]
+```
+
+**Why the graph shape helps** at scale: explicit state and transitions make an agent *inspectable* and
+*persistable* (checkpoint, resume, time-travel-debug), cycles and branches are first-class (loops,
+retries, human-in-the-loop pauses), and the structure is shared vocabulary across a team. **Why it can
+hurt:** indirection and a learning curve, version churn, and the temptation to force a simple
+three-step workflow into a graph when a plain function would do ([[s3-m1-l1]]).
+
+<Callout variant="key" title="The framework is the loop, standardized">
+LangGraph gives your hand-written agent loop a shared structure: nodes, edges, state, checkpoints.
+That's genuinely valuable for complex, stateful, team-maintained agents. It adds no capability you
+couldn't write yourself — so if a direct function is clearer for your task, use the function.
+</Callout>
+
+## Mathematical foundations
+
+LangGraph's execution is a **state machine / directed graph** walk — the same discrete dynamical system
+from [[s3-m1-l2]]. Nodes are transition functions $f_v: S\to S$; from node $v$ the next node is chosen by
+a (possibly conditional) edge $\delta(v, s)$. Execution is the sequence
+$$ (v_{0}, s_{0}) \to (v_{1}, s_{1}) \to \cdots, \quad s_{t+1}=f_{v_t}(s_t),\ v_{t+1}=\delta(v_t, s_{t+1}), $$
+halting when $v_t=\text{END}$. Because branching and cycles are explicit edges, the reachable behavior
+is exactly the graph's paths — which is *why* the representation is debuggable: a run is a concrete path
+through a finite graph, and a checkpointer saving $(v_t, s_t)$ lets you resume or replay from any point.
+Nothing here exceeds the expressiveness of the raw loop; the graph just makes the control flow a
+first-class, serializable object instead of implicit in your code.
+
+## Hands-on implementation
+
+A tiny `StateGraph` executor — nodes transform a shared state, a conditional edge retries, and `END`
+stops — mirroring LangGraph's model closely enough that the real API will feel familiar. Note how
+little it takes: the "framework" is a ~15-line loop over a graph.
+
+<CodeTutorial
+  title="A minimal StateGraph executor (LangGraph-style)"
+  exerciseId="stategraph"
+  language="python"
+  setup={`# No dependencies — a stand-in that mirrors LangGraph's node/edge/state execution.`}
+  starter={`END = "__end__"
+
+class StateGraph:
+    def __init__(self):
+        self.nodes, self.edges, self.cond, self.entry = {}, {}, {}, None
+    def add_node(self, name, fn): self.nodes[name] = fn
+    def add_edge(self, a, b): self.edges[a] = b
+    def add_conditional(self, a, fn): self.cond[a] = fn
+    def set_entry(self, name): self.entry = name
+    def run(self, state, max_steps=20):
+        node, steps = self.entry, 0
+        # TODO: while node != END and steps < max_steps:
+        #   state = self.nodes[node](state)          # run the node on shared state
+        #   pick next node: self.cond[node](state) if conditional, else self.edges.get(node, END)
+        #   steps += 1
+        # return state
+        raise NotImplementedError
+
+g = StateGraph()
+g.add_node("plan",   lambda s: {**s, "plan": ["search", "answer"]})
+g.add_node("search", lambda s: {**s, "found": "fact about " + s["query"], "tries": s.get("tries", 0) + 1})
+g.add_node("answer", lambda s: {**s, "answer": "Answer: " + s["found"]})
+g.set_entry("plan")
+g.add_edge("plan", "search")
+g.add_conditional("search", lambda s: "search" if not s.get("found") else "answer")
+g.add_edge("answer", END)
+
+final = g.run({"query": "agents"})
+print("plan:", final["plan"])
+print("tries:", final["tries"])
+print(final["answer"])`}
+  solution={`END = "__end__"
+
+class StateGraph:
+    def __init__(self):
+        self.nodes, self.edges, self.cond, self.entry = {}, {}, {}, None
+    def add_node(self, name, fn): self.nodes[name] = fn
+    def add_edge(self, a, b): self.edges[a] = b
+    def add_conditional(self, a, fn): self.cond[a] = fn
+    def set_entry(self, name): self.entry = name
+    def run(self, state, max_steps=20):
+        node, steps = self.entry, 0
+        while node != END and steps < max_steps:
+            state = self.nodes[node](state)
+            if node in self.cond:
+                node = self.cond[node](state)
+            else:
+                node = self.edges.get(node, END)
+            steps += 1
+        return state
+
+g = StateGraph()
+g.add_node("plan",   lambda s: {**s, "plan": ["search", "answer"]})
+g.add_node("search", lambda s: {**s, "found": "fact about " + s["query"], "tries": s.get("tries", 0) + 1})
+g.add_node("answer", lambda s: {**s, "answer": "Answer: " + s["found"]})
+g.set_entry("plan")
+g.add_edge("plan", "search")
+g.add_conditional("search", lambda s: "search" if not s.get("found") else "answer")
+g.add_edge("answer", END)
+
+final = g.run({"query": "agents"})
+print("plan:", final["plan"])
+print("tries:", final["tries"])
+print(final["answer"])`}
+  expectedOutput={`plan: ['search', 'answer']
+tries: 1
+Answer: fact about agents`}
+>
+Each node returns an updated state; the conditional edge after `search` would loop back if nothing were
+found (here it finds on the first try, so `tries` is 1) and otherwise routes to `answer`, then `END`.
+That's the whole LangGraph execution model in miniature — real LangGraph adds typed state, persistence,
+streaming, and parallelism, but the node/edge/state walk is exactly this.
+</CodeTutorial>
+
+## Real-world applications
+
+LangChain/LangGraph is the most widely adopted agent stack, used for RAG apps, tool-using assistants,
+and complex stateful agents where checkpointing, human-in-the-loop pauses, and explicit branching earn
+their keep. Teams pick it for the shared vocabulary and the ecosystem of integrations. The flip side —
+and the reason this stage comes *after* you can build from scratch — is that frameworks churn, abstract
+away details you sometimes need, and invite over-engineering; knowing the underlying loop lets you drop
+to raw code exactly where the abstraction fights you. Other frameworks ([[s8-m2-l1]], [[s8-m2-l2]]) make
+different bets on the same primitives.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="LangGraph documentation" source="LangChain" url="https://langchain-ai.github.io/langgraph/">
+    The official guide to StateGraph, nodes/edges, conditional edges, checkpointers, and human-in-the
+    -loop — map each to what you built from scratch.
+  </Resource>
+  <Resource kind="docs" title="LangChain documentation" source="LangChain" url="https://python.langchain.com/docs/introduction/">
+    The building-block toolkit: model wrappers, prompts, output parsers, retrievers, and tool adapters.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Map node/edge/state/END to your scratch agent.", "What does the graph add over a plain loop?"]} solution={"LangGraph maps directly onto the from-scratch agent loop: a StateGraph + state schema is the agent's state object; a node is one think/act step (a function that transforms the shared state, i.e. s_{t+1}=f(s_t)); an edge is the next-step transition; a conditional edge is the branching/termination logic; END is the loop's stop condition; and a checkpointer persists state across steps/sessions. So 'running the agent' is walking the graph, threading state, until END — the same discrete dynamical system you already built. What the graph representation ADDS over a plain loop is not capability (it's equally expressive) but structure: control flow becomes an explicit, serializable, first-class object, which makes the agent inspectable and debuggable (a run is a concrete path through a finite graph), persistable/resumable/replayable via checkpoints, and gives a team shared vocabulary; branches, cycles, retries, and human-in-the-loop pauses are first-class edges. The costs are indirection, a learning curve, version churn, and the temptation to over-structure a task a plain function would handle."}>
+Map LangGraph's node, edge, conditional edge, state, and END onto the agent you built from scratch, and
+explain what the graph representation adds over a plain loop (and at what cost).
+</Exercise>
+
+<Exercise kind="conceptual" difficulty="easy" hints={["Simple fixed steps vs complex stateful agent.", "Recall workflow vs agent."]} solution={"Reach for LangGraph when the agent is complex and stateful in ways the graph earns: long-running or multi-session agents that need checkpointing/resume, non-trivial branching and cycles (retries, loops, conditional routing), human-in-the-loop pauses, parallel branches, and team-maintained systems that benefit from a shared, inspectable structure and the integration ecosystem. Prefer a plain function/direct code when the task is a simple, fixed sequence of steps — a workflow (s3-m1-l1) you can fully enumerate — where the graph's indirection, learning curve, and version churn add cost without adding value; forcing a three-step pipeline into a StateGraph is over-engineering. The deciding question is whether the control flow is complex and stateful enough that making it a first-class, persistable object pays for the abstraction."}>
+Give one situation where LangGraph is the right choice and one where a plain function is better, and
+state the deciding question.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s8-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "In LangGraph, a node is:",
+      options: [
+        "A separate language model",
+        "A function that transforms the shared state (one think/act step of the agent loop)",
+        "A vector database",
+        "A prompt template only",
+      ],
+      answer: 1,
+      explanation: "Nodes are state-transition functions s_{t+1}=f(s_t); edges pick the next node — the loop, drawn as a graph.",
+    },
+    {
+      prompt: "Why does this stage come AFTER building agents from scratch?",
+      options: [
+        "Frameworks are deprecated",
+        "So you understand the underlying loop and can judge when the framework helps vs. hurts and drop to raw code when needed",
+        "Because frameworks require no code",
+        "Because scratch agents can't use tools",
+      ],
+      answer: 1,
+      explanation: "The framework adds structure, not capability; knowing the machinery is what lets you use it well.",
+    },
+    {
+      prompt: "A key benefit of representing an agent as an explicit graph with a checkpointer is:",
+      options: [
+        "It makes the model larger",
+        "Runs become inspectable, persistable, and resumable/replayable — control flow is a first-class object",
+        "It removes the need for state",
+        "It guarantees correctness",
+      ],
+      answer: 1,
+      explanation: "A run is a concrete path through a finite graph; saving (node, state) lets you resume, replay, and debug.",
+    },
+  ]}
+/>
