@@ -1,0 +1,220 @@
+## Intuitive explanation
+
+The agent field moves faster than any textbook can track. The durable skill isn't knowing today's
+results — it's being able to **read a new paper, extract what's real, and judge whether to believe it**.
+This lesson is a method for that, plus the single most useful habit: *distrust a headline number until
+you've seen its error bar.*
+
+A structured read beats a linear one. Instead of reading start to finish, dissect a paper along six
+axes:
+
+1. **Problem** — what question, and why does it matter?
+2. **Method** — what's the actual mechanism (not the branding)?
+3. **Math** — what's the core equation or algorithm, stripped of notation?
+4. **Results** — what was measured, on what benchmark, compared to what baseline?
+5. **Limits** — what did the authors (and the setup) *not* show?
+6. **Extensions** — what would you try next, and how would you reproduce it?
+
+The critical-reading payoff is at axis 4–5: a result is a *claim under uncertainty*, and the job is to
+separate real signal from noise, cherry-picking, and unfair baselines.
+
+## Technical deep dive
+
+**A repeatable reading pass** (a three-pass approach works well — skim, read, and only then dig into the
+math): first get the problem and claim from title/abstract/figures; second understand the method and
+results; third reconstruct the core math and check the experiments. The six axes above are what you fill
+in.
+
+**Reading results critically** — the questions that catch most overclaims:
+
+- **Which benchmark, which metric?** A gain on a saturated or gameable benchmark means little; and as
+  [[s11-m2-l1]] showed, pass@$k$ without $k$, or "success rate" without a definition, is uninterpretable.
+- **What baseline?** An improvement is only as meaningful as what it's compared to — a weak or
+  under-tuned baseline inflates the delta. Is the comparison apples-to-apples (same data, same budget,
+  same $k$)?
+- **Is the gap bigger than the noise?** This is the one people skip. A reported "+6 points" on a small
+  eval set may be within the confidence interval — i.e. possibly nothing. Always ask for $n$ and an error
+  bar.
+- **Does it reproduce?** Is there code, are seeds/hyperparameters given, is the eval set public? The ML
+  reproducibility checklist exists because "we got 90%" without these is not yet a result you can build
+  on.
+
+**Planning a reproduction** is the ultimate critical read: identify the minimal claim, find or rebuild
+the eval, run the baseline *and* the method under identical conditions, and compare with error bars. If
+you can't specify how you'd reproduce it, you don't yet understand the paper.
+
+<Callout variant="warning" title="A number without an error bar is a rumor">
+The most common way to be misled by a paper is to take a headline delta at face value. Before believing
+"method B beats A by X," ask: on how many examples (n)? what's the confidence interval? do the intervals
+overlap? A gain smaller than the noise band is not evidence. This one habit — demanding $n$ and an error
+bar — will correctly discount a large fraction of overstated claims.
+</Callout>
+
+## Mathematical foundations
+
+The core tool for reading results is the **confidence interval** on a reported rate. If a system solves
+$x$ of $n$ benchmark tasks, the estimated success rate is $\hat p=x/n$ with standard error
+$\mathrm{SE}=\sqrt{\hat p(1-\hat p)/n}$, and the (Wald) 95% interval is $\hat p\pm 1.96\,\mathrm{SE}$. The
+width shrinks like $1/\sqrt n$ — the quantitative reason small eval sets can't support fine distinctions.
+To compare two systems, a quick check is whether their intervals **overlap**: with $A=72/100$
+($\hat p_A=0.72$, CI $[0.632,0.808]$) and $B=78/100$ ($\hat p_B=0.78$, CI $[0.699,0.861]$), the intervals
+overlap ($0.699<0.808$), so a $6$-point gap at $n=100$ is **not** statistically convincing — it could be
+noise. (Overlap is a conservative heuristic; the proper test is a two-proportion $z$-test, but "do the
+error bars overlap?" catches most of the damage.) How much data would resolve a true $6$-point gap?
+Setting the gap to exceed twice the half-width, $0.06>2\cdot 1.96\sqrt{0.75\cdot0.25/n}$, needs
+$n\approx 850$ — an order of magnitude more than $100$. The lesson generalizes: **the resolvable effect
+size scales like $1/\sqrt n$**, so demanding to know $n$ is demanding to know what differences the
+experiment could even detect.
+
+## Hands-on implementation
+
+The critical-reading tool in code: compute Wald confidence intervals for two reported systems, check
+whether the intervals overlap (is the gap real?), and estimate how large the eval set would need to be to
+resolve the claimed gap. The verdict — a "+6 point" improvement at $n=100$ is within the noise.
+
+<CodeTutorial
+  title="Confidence intervals: is the reported improvement real?"
+  exerciseId="read-research-ci"
+  language="python"
+  setup={`# No dependencies. The statistics that separate a result from a rumor.`}
+  starter={`import math
+
+def wald_ci(successes, n, z=1.96):
+    # TODO: p = successes/n; half = z*sqrt(p*(1-p)/n); return (p, (p-half, p+half)).
+    raise NotImplementedError
+
+A_succ, B_succ, n = 72, 78, 100
+pA, ciA = wald_ci(A_succ, n)
+pB, ciB = wald_ci(B_succ, n)
+print("system A: " + format(pA, ".3f") + "  95% CI [" + format(ciA[0], ".3f") + ", " + format(ciA[1], ".3f") + "]")
+print("system B: " + format(pB, ".3f") + "  95% CI [" + format(ciB[0], ".3f") + ", " + format(ciB[1], ".3f") + "]")
+
+overlap = ciA[1] >= ciB[0]
+print("CIs overlap:", overlap)
+print("claim 'B > A' supported at n=100:", not overlap)
+
+gap = pB - pA
+needed = None
+for n_try in range(100, 5001, 50):
+    half = 1.96 * math.sqrt(0.75 * 0.25 / n_try)
+    if gap > 2 * half:
+        needed = n_try
+        break
+print("approx n needed to resolve a 6-point gap:", needed)`}
+  solution={`import math
+
+def wald_ci(successes, n, z=1.96):
+    p = successes / n
+    half = z * math.sqrt(p * (1 - p) / n)
+    return p, (p - half, p + half)
+
+A_succ, B_succ, n = 72, 78, 100
+pA, ciA = wald_ci(A_succ, n)
+pB, ciB = wald_ci(B_succ, n)
+print("system A: " + format(pA, ".3f") + "  95% CI [" + format(ciA[0], ".3f") + ", " + format(ciA[1], ".3f") + "]")
+print("system B: " + format(pB, ".3f") + "  95% CI [" + format(ciB[0], ".3f") + ", " + format(ciB[1], ".3f") + "]")
+
+overlap = ciA[1] >= ciB[0]
+print("CIs overlap:", overlap)
+print("claim 'B > A' supported at n=100:", not overlap)
+
+gap = pB - pA
+needed = None
+for n_try in range(100, 5001, 50):
+    half = 1.96 * math.sqrt(0.75 * 0.25 / n_try)
+    if gap > 2 * half:
+        needed = n_try
+        break
+print("approx n needed to resolve a 6-point gap:", needed)`}
+  expectedOutput={`system A: 0.720  95% CI [0.632, 0.808]
+system B: 0.780  95% CI [0.699, 0.861]
+CIs overlap: True
+claim 'B > A' supported at n=100: False
+approx n needed to resolve a 6-point gap: 850`}
+>
+B's 0.78 looks like a clear win over A's 0.72 — until you draw the error bars: the intervals overlap, so
+at n=100 the 6-point gap is within the noise and the claim "B beats A" is *not* supported. Resolving a
+true 6-point difference would need ~850 examples, ~8× more. This is the single most valuable habit in
+reading agent research: a number without an error bar is a rumor, and the error bar shrinks only as
+1/√n.
+</CodeTutorial>
+
+## Real-world applications
+
+This is the daily work of anyone building on frontier agent research. New agent papers and benchmark
+results appear constantly; the ones worth acting on are those whose claims survive the questions above —
+right benchmark, fair baseline, gap beyond the noise, reproducible setup. Teams use exactly this
+discipline when deciding whether to adopt a new method: reproduce the minimal claim against their own
+baseline under identical conditions, with error bars, before betting a roadmap on it. The reproducibility
+movement in ML (checklists, code/data release norms) exists because the field learned the hard way that
+headline numbers without $n$, seeds, and baselines don't reliably replicate. The capstone skill of this
+entire curriculum is this: you can now read a claim about an agent, locate the mechanism in terms of the
+loops, memory, tools, planning, and RL you've studied, and judge — quantitatively — whether to believe
+it.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="How to Read a Paper" source="S. Keshav (Stanford PDF)" url="https://web.stanford.edu/class/ee384m/Handouts/HowtoReadPaper.pdf">
+    The classic three-pass method for efficiently dissecting a research paper — skim, grasp, then
+    reconstruct the details.
+  </Resource>
+  <Resource kind="paper" title="Improving Reproducibility in ML Research (the ML Reproducibility Checklist)" source="Pineau et al., 2020 (arXiv)" url="https://arxiv.org/abs/2003.12206">
+    The checklist and norms (code, data, seeds, compute, error bars) that distinguish a reproducible
+    result from an unverifiable headline.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Six axes; the key questions at results/limits.", "What single habit discounts most overclaims?"]} solution={"Dissect a paper along six axes rather than reading linearly: (1) Problem — what question and why it matters; (2) Method — the actual mechanism, not the branding; (3) Math — the core equation/algorithm stripped of notation; (4) Results — what was measured, on which benchmark, versus which baseline; (5) Limits — what the authors and setup did NOT show; (6) Extensions — what you'd try next and how you'd reproduce it. A three-pass reading (skim title/abstract/figures for the claim; read method and results; then reconstruct the math and check experiments) is how you fill them in. Critical reading lives at axes 4–5, with four questions that catch most overclaims: which benchmark/metric (a gain on a saturated or gameable benchmark, or a pass@k without k, is uninterpretable); what baseline (a weak/under-tuned baseline inflates the delta — is it apples-to-apples on data, budget, and k?); is the gap bigger than the noise (the step people skip — a '+6 points' on a small set may be within the confidence interval); and does it reproduce (code, seeds, hyperparameters, public eval). The single most valuable habit is demanding n and an error bar before believing a headline delta: a gain smaller than the noise band is not evidence. Planning a reproduction is the ultimate critical read — if you can't specify how you'd reproduce the minimal claim (rebuild the eval, run baseline AND method under identical conditions, compare with error bars), you don't yet understand the paper."}>
+Describe the six-axis structured reading method and the critical-reading questions at the results/limits
+stage, and name the single habit that discounts the largest fraction of overstated claims.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["Wald CI p̂ ± 1.96·sqrt(p̂(1−p̂)/n); do the bars overlap?", "Resolvable effect size scales like 1/√n."]} solution={"For a system solving x of n tasks, the success rate estimate is p̂ = x/n with standard error SE = sqrt(p̂(1−p̂)/n), and the 95% Wald CI is p̂ ± 1.96·SE. For A = 72/100: p̂_A = 0.72, SE = sqrt(0.72·0.28/100) = sqrt(0.002016) ≈ 0.0449, CI ≈ [0.632, 0.808]. For B = 78/100: p̂_B = 0.78, SE = sqrt(0.78·0.22/100) = sqrt(0.001716) ≈ 0.0414, CI ≈ [0.699, 0.861]. The intervals OVERLAP (B's lower bound 0.699 < A's upper bound 0.808), so a 6-point gap at n=100 is NOT statistically convincing — it could be noise; the claim 'B > A' is unsupported at this sample size. (Overlap is a conservative heuristic; the rigorous test is a two-proportion z-test, but the error-bar check catches most of the damage.) To resolve a true 6-point gap, require the gap to exceed twice the half-width: 0.06 > 2·1.96·sqrt(0.75·0.25/n). Solving, 1.96·sqrt(0.1875/n) < 0.03 ⇒ sqrt(0.1875/n) < 0.01531 ⇒ 0.1875/n < 0.0002343 ⇒ n > ~800, so n ≈ 850 suffices — roughly 8× more than 100. The general lesson: the CI half-width, and hence the smallest resolvable effect, scales like 1/√n, so to detect an effect half as large you need ~4× the data. Asking for n is asking what differences the experiment could even detect."}>
+Give the Wald CI for a reported rate, compute the intervals for $A=72/100$ and $B=78/100$, determine
+whether the 6-point gap is convincing at $n=100$, and explain (via the $1/\sqrt n$ scaling) why resolving
+it needs $n\approx 850$.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s11-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "The single most valuable habit when reading a reported improvement in an agent paper is:",
+      options: [
+        "Trust the largest number",
+        "Demand n and an error bar — a gain smaller than the confidence-interval noise band is not evidence",
+        "Count the number of pages",
+        "Prefer papers with more equations",
+      ],
+      answer: 1,
+      explanation: "A number without an error bar is a rumor; the interval shrinks only as 1/√n, so small eval sets can't support fine distinctions.",
+    },
+    {
+      prompt: "Two systems report 72/100 and 78/100. Their 95% CIs overlap. You should conclude:",
+      options: [
+        "B is clearly better — it's 6 points higher",
+        "The 6-point gap is within the noise at n=100, so 'B beats A' is not statistically supported; you'd need ~850 examples to resolve it",
+        "A is better because it has fewer successes",
+        "The result is fabricated",
+      ],
+      answer: 1,
+      explanation: "Overlapping error bars mean the difference may be noise; resolvable effect size scales like 1/√n.",
+    },
+    {
+      prompt: "Planning a reproduction is described as the ultimate critical read because:",
+      options: [
+        "It is always easy",
+        "If you can't specify how you'd reproduce the minimal claim (rebuild eval, run baseline AND method identically, compare with error bars), you don't yet understand the paper",
+        "Reproduction replaces reading",
+        "It requires no baseline",
+      ],
+      answer: 1,
+      explanation: "Reproduction forces you to pin down the exact claim, conditions, and fair comparison — the core of critical reading.",
+    },
+  ]}
+/>

@@ -1,0 +1,210 @@
+## Intuitive explanation
+
+The most striking recent agents don't live in a chat box — they operate **real software**: a computer-use
+agent moves the mouse and types into whatever app is on screen; a browser agent navigates web pages,
+clicks, and fills forms; a coding agent edits a real repository, runs the tests, reads the failures, and
+iterates. These are the Stage 3–6 ideas (the agent loop, tool use, reflection) pointed at the messiest
+possible environment: the actual tools humans use, with all their irregularity.
+
+Two things make this hard in a way pure-text tasks aren't. First, the **action space is huge and
+low-level** — every pixel, every DOM element, every shell command is a possible action, and most lead
+nowhere. Second, **evaluation is hard**: "did it succeed?" has to be checked against the real
+environment's state (did the PR actually fix the bug? did the form actually submit?), which is exactly
+why this field is organized around **benchmarks** with deterministic success checks ([[s9-m1-l1]]). You
+can't improve what you can't measure, and measuring real-software agents is itself a research
+contribution.
+
+## Technical deep dive
+
+**Computer-use agents** perceive the screen (a screenshot, often with accessibility-tree annotations) and
+act through mouse/keyboard primitives. The grounding problem — mapping "click the submit button" to exact
+coordinates — is central, and the loop is a tight perceive→act→observe cycle ([[s3-m1-l2]]) over a
+visual state.
+
+**Browser agents** work at the DOM level: the observation is the page's elements, actions are
+click/type/navigate. More structured than raw pixels, but real sites are adversarial to automation
+(dynamic content, pop-ups, auth), so robustness and recovery ([[s3-m3-l2]]) dominate. **WebArena**-style
+benchmarks evaluate these on realistic, self-hosted web tasks with programmatic success checks.
+
+**Coding agents** are the most mature: edit files, run commands, read tool output ([[s6-m1-l1]]), and loop
+until tests pass — a natural fit because the environment gives a *cheap, objective verifier* (the test
+suite). This is why coding is where RL-with-verifiable-rewards ([[s11-m1-l1]]) and agentic benchmarks are
+furthest along.
+
+**Evaluation is the backbone.** Two standard metrics:
+
+- **pass@k** (from HumanEval/Codex): sample $k$ solutions; the task counts as solved if *any* passes the
+  tests. It measures capability-with-multiple-tries and is estimated unbiasedly from $n\ge k$ samples.
+- **resolved rate** (SWE-bench): the fraction of real GitHub issues where the agent's patch makes the
+  repo's tests pass — an end-to-end, deterministic check on genuine software tasks.
+
+<Callout variant="key" title="These agents are defined by their benchmarks">
+Computer/browser/coding agents operate messy real environments where 'success' can only be judged against
+actual environment state — so the field advances through benchmarks with deterministic checks (SWE-bench
+resolved rate, WebArena task success, HumanEval pass@k). When you read a claim about one of these agents,
+the first question is <em>which benchmark, measured how</em> — the metric <em>is</em> the result.
+</Callout>
+
+## Mathematical foundations
+
+The **pass@k** estimator (Chen et al., 2021) is the key piece of math. Naively sampling $k$ solutions and
+checking if any passes is high-variance; instead, sample $n\ge k$ solutions, count $c$ that pass, and
+compute the *expected* probability that a random $k$-subset contains at least one correct solution:
+$$ \text{pass@}k \;=\; 1-\frac{\binom{n-c}{k}}{\binom{n}{k}}. $$
+The fraction $\binom{n-c}{k}/\binom{n}{k}$ is the probability of drawing $k$ solutions *all from the $n-c$
+failures* (i.e. all-fail), so one minus it is "at least one passes." When $n-c<k$ there aren't enough
+failures to fill a $k$-subset, so pass@$k=1$. This estimator is **unbiased** and low-variance, which is
+why it's the standard. Note the sharp dependence on $k$: with $n=5,\ c=2$, pass@1$=1-\binom{4}{1}/\binom{5}{1}=1-4/5=0.4$
+(the same as $c/n$, as it must be at $k=1$), but pass@3$=1-\binom{3}{3}/\binom{5}{3}=1-1/10=0.9$ — more
+tries dramatically raises measured success, which is exactly why a reported pass@$k$ is meaningless
+without stating $k$. A benchmark's headline number is then the mean over tasks (a resolved rate is the
+$k=1$ case: solved or not per task, averaged).
+
+## Hands-on implementation
+
+The pass@k estimator over a tiny coding benchmark: for each task with $n$ samples and $c$ correct,
+compute pass@1 and pass@3, then the benchmark-level means. Watch how pass@3 ≫ pass@1 for partially-solved
+tasks — the reason $k$ must always be reported with the number.
+
+<CodeTutorial
+  title="The unbiased pass@k estimator over a coding benchmark"
+  exerciseId="pass-at-k"
+  language="python"
+  setup={`# No dependencies. math.comb gives exact binomial coefficients.`}
+  starter={`from math import comb
+
+def pass_at_k(n, c, k):
+    # TODO: pass@k = 1 - C(n-c, k)/C(n, k). If n-c < k, return 1.0
+    #   (not enough failures to fill a k-subset, so some correct sample is always picked).
+    raise NotImplementedError
+
+tasks = [{"name": "two-sum", "n": 5, "c": 2},
+         {"name": "parser",  "n": 5, "c": 1},
+         {"name": "sorter",  "n": 5, "c": 5}]
+
+for t in tasks:
+    p1 = pass_at_k(t["n"], t["c"], 1)
+    p3 = pass_at_k(t["n"], t["c"], 3)
+    print(t["name"].ljust(8) + " c=" + str(t["c"]) + "/" + str(t["n"]) +
+          "  pass@1=" + str(round(p1, 3)) + "  pass@3=" + str(round(p3, 3)))
+
+mean_p1 = sum(pass_at_k(t["n"], t["c"], 1) for t in tasks) / len(tasks)
+mean_p3 = sum(pass_at_k(t["n"], t["c"], 3) for t in tasks) / len(tasks)
+print("benchmark pass@1:", round(mean_p1, 3))
+print("benchmark pass@3:", round(mean_p3, 3))`}
+  solution={`from math import comb
+
+def pass_at_k(n, c, k):
+    if n - c < k:
+        return 1.0
+    return 1.0 - comb(n - c, k) / comb(n, k)
+
+tasks = [{"name": "two-sum", "n": 5, "c": 2},
+         {"name": "parser",  "n": 5, "c": 1},
+         {"name": "sorter",  "n": 5, "c": 5}]
+
+for t in tasks:
+    p1 = pass_at_k(t["n"], t["c"], 1)
+    p3 = pass_at_k(t["n"], t["c"], 3)
+    print(t["name"].ljust(8) + " c=" + str(t["c"]) + "/" + str(t["n"]) +
+          "  pass@1=" + str(round(p1, 3)) + "  pass@3=" + str(round(p3, 3)))
+
+mean_p1 = sum(pass_at_k(t["n"], t["c"], 1) for t in tasks) / len(tasks)
+mean_p3 = sum(pass_at_k(t["n"], t["c"], 3) for t in tasks) / len(tasks)
+print("benchmark pass@1:", round(mean_p1, 3))
+print("benchmark pass@3:", round(mean_p3, 3))`}
+  expectedOutput={`two-sum  c=2/5  pass@1=0.4  pass@3=0.9
+parser   c=1/5  pass@1=0.2  pass@3=0.6
+sorter   c=5/5  pass@1=1.0  pass@3=1.0
+benchmark pass@1: 0.533
+benchmark pass@3: 0.833`}
+>
+pass@3 towers over pass@1 for the partially-solved tasks (two-sum 0.4→0.9, parser 0.2→0.6) because more
+samples mean more chances to hit a passing one; the fully-solved `sorter` is 1.0 at any k. The benchmark
+headline jumps from 0.533 to 0.833 purely by changing k — which is exactly why "our agent scores 83%" is
+meaningless without "pass@3". This estimator is the HumanEval/Codex standard; SWE-bench's resolved rate
+is the k=1 version on real GitHub issues.
+</CodeTutorial>
+
+## Real-world applications
+
+Coding agents are in daily production use (edit-run-test loops over real repos), and SWE-bench resolved
+rate has become the headline metric teams compete on — precisely because it's an end-to-end deterministic
+check on genuine software tasks. Computer-use and browser agents are earlier but advancing fast (screen
+and DOM operation for automating software workflows), evaluated on WebArena and similar realistic-task
+suites. The open problems are honest and large: reliability over long multi-step tasks (the $p^n$ decay
+of [[s3-m3-l2]]), robust grounding (acting on the right element), safety when an agent can operate your
+real computer ([[s9-m2-l1]], [[s9-m2-l2]]), and benchmarks that resist gaming and overfitting. The
+through-line of this whole stage: these are *research results reported on specific benchmarks*, so the
+critical-reading method of [[s11-m2-l2]] — which benchmark, which metric, what $k$, what baseline — is how
+you tell real progress from a headline.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Evaluating Large Language Models Trained on Code (Codex / HumanEval)" source="Chen et al., 2021 (arXiv)" url="https://arxiv.org/abs/2107.03374">
+    Introduces HumanEval and the unbiased pass@k estimator used in this lesson — the foundation of coding
+    -agent evaluation.
+  </Resource>
+  <Resource kind="paper" title="SWE-bench: Can Language Models Resolve Real-World GitHub Issues?" source="Jimenez et al., 2023 (arXiv)" url="https://arxiv.org/abs/2310.06770">
+    The benchmark of real GitHub issues with test-based resolved-rate scoring — the standard end-to-end
+    coding-agent metric.
+  </Resource>
+  <Resource kind="paper" title="WebArena: A Realistic Web Environment for Building Autonomous Agents" source="Zhou et al., 2023 (arXiv)" url="https://arxiv.org/abs/2307.13854">
+    A self-hosted, realistic web environment with programmatic success checks — how browser agents are
+    rigorously evaluated.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Huge low-level action space; success judged against real env state.", "Why is the field organized around benchmarks?"]} solution={"Computer-use, browser, and coding agents point the Stage 3–6 ideas (agent loop, tool use, reflection) at real software environments: a computer-use agent perceives the screen (screenshot + accessibility tree) and acts via mouse/keyboard; a browser agent works at the DOM level (click/type/navigate); a coding agent edits a real repo, runs commands, reads output, and loops until tests pass. Two things make this harder than text tasks. (1) The action space is huge and low-level — every pixel, DOM element, or shell command is a possible action and most lead nowhere, so grounding (mapping an intent like 'click submit' to the exact action) and recovery dominate. (2) Evaluation is hard: 'did it succeed?' can only be judged against the real environment's STATE (did the PR fix the bug? did the form submit?), not against a reference string. That second point is why the field is organized around BENCHMARKS with deterministic success checks — SWE-bench (resolved rate: does the patch make the repo's tests pass on real GitHub issues), WebArena (programmatic task-success checks on realistic self-hosted web tasks), HumanEval (pass@k on coding problems). You can't improve what you can't measure, and building a benchmark that checks real-environment success is itself a research contribution; coding agents are most mature precisely because the test suite is a cheap, objective verifier. The practical consequence: when reading a claim, the first question is which benchmark and which metric — the metric IS the result."}>
+Explain what makes computer/browser/coding agents harder than text tasks (action space and evaluation),
+and why the field is organized around benchmarks with deterministic success checks.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["pass@k = 1 − C(n−c,k)/C(n,k); the fraction is P(all k fail).", "Compute pass@1 and pass@3 for n=5,c=2; why report k?"]} solution={"The unbiased pass@k estimator (Chen et al., 2021): sample n ≥ k solutions, count c that pass the tests, and compute pass@k = 1 − C(n−c, k)/C(n, k). Derivation: C(n−c, k)/C(n, k) is the probability that a uniformly random k-subset of the n samples is drawn ENTIRELY from the n−c failing samples (all-fail), so 1 minus it is the probability that at least one of the k passes. Edge case: if n−c < k there aren't enough failures to fill a k-subset, C(n−c,k)=0, so pass@k = 1. For n=5, c=2: pass@1 = 1 − C(3,1)/C(5,1) = 1 − 3/5 = 0.4 (equal to c/n = 2/5, as it must be at k=1); pass@3 = 1 − C(3,3)/C(5,3) = 1 − 1/10 = 0.9. The estimator is unbiased and lower-variance than naively drawing k and checking — which is why it's standard. The sharp k-dependence (0.4 at k=1 vs 0.9 at k=3 for the SAME model/task) is the reason a reported pass@k is meaningless without stating k: more tries mechanically raises measured success, so 'scores 90%' at an unstated (large) k can describe a model that solves only 40% on a single try. A benchmark headline is the mean of per-task pass@k; a resolved rate (SWE-bench) is the k=1 case (solved-or-not per task, averaged)."}>
+State the pass@k estimator, derive it from the all-fail probability, compute pass@1 and pass@3 for
+$n=5,\,c=2$, and explain why a reported pass@$k$ is meaningless without stating $k$.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s11-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "Coding agents are the most mature of the real-environment agents largely because:",
+      options: [
+        "Code is shorter than prose",
+        "The environment provides a cheap, objective verifier (the test suite), enabling deterministic success checks and RL with verifiable rewards",
+        "They need no tools",
+        "Repositories are small",
+      ],
+      answer: 1,
+      explanation: "A test suite gives ground truth, which is why SWE-bench resolved rate and pass@k thrive there.",
+    },
+    {
+      prompt: "The pass@k estimator pass@k = 1 − C(n−c,k)/C(n,k) computes:",
+      options: [
+        "The number of tokens used",
+        "The probability that at least one of a random k-subset of the n samples passes (1 minus the probability all k are failures)",
+        "The latency of the agent",
+        "The fraction of lines changed",
+      ],
+      answer: 1,
+      explanation: "C(n−c,k)/C(n,k) is P(all k drawn from the n−c failures); it's unbiased and the HumanEval/Codex standard.",
+    },
+    {
+      prompt: "Why must a reported pass@k always state k?",
+      options: [
+        "k is a random seed",
+        "Measured success rises sharply with k (e.g. 0.4 at k=1 but 0.9 at k=3 for the same model), so an unstated k makes the number uninterpretable",
+        "k changes the model size",
+        "k is only for latency",
+      ],
+      answer: 1,
+      explanation: "More tries mechanically increases pass@k; comparing agents requires the same k.",
+    },
+  ]}
+/>

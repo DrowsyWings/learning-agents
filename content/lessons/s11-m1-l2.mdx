@@ -1,0 +1,236 @@
+## Intuitive explanation
+
+An agent that only *reacts* is limited; an agent that can *imagine consequences before acting* is far
+more powerful. That's the promise of a **world model**: an internal, learned model of "if I'm in this
+state and take this action, what happens next and what reward do I get?" With such a model, the agent can
+**plan** by simulating candidate actions in its head — rolling them forward and choosing the one with the
+best imagined outcome — instead of discovering consequences only by trial in the real world. It's the
+model-based counterpart to the search and MDP planning of Stage 4 ([[s4-m1-l1]], [[s4-m2-l1]]), but with
+the dynamics *learned* rather than hand-specified.
+
+Two closely related frontiers build on this:
+
+- **Long-horizon reasoning** — staying coherent and making progress over very long tasks (hundreds of
+  steps), where errors compound and keeping track of state is itself hard ([[s4-m3-l2]]).
+- **Self-improving agents** — agents that get better *from their own experience*: writing reusable skills
+  after solving a task, generating their own training data, or critiquing and retrying their own work
+  ([[s3-m2-l2]]). The dream is a loop where the agent's successes become capabilities it keeps.
+
+These are **research directions**, not solved problems — read the claims critically ([[s11-m2-l2]]).
+
+## Technical deep dive
+
+**Model-based planning.** Given a learned model $\hat T(s,a)\to(s',\,r)$, the agent plans by **imagined
+rollouts**: from the current state, simulate each candidate action (and the policy's continuation) some
+horizon forward *inside the model*, sum the discounted imagined reward, and pick the first action of the
+best rollout. This is exactly value-based lookahead ([[s4-m2-l1]]) with a learned $\hat T$. The payoff is
+**sample efficiency** — imagined experience is free and fast, so the agent can "practice" far more than
+real interactions allow (the core idea behind Dreamer-style agents that learn in imagination). The
+risk is **model error**: the planner is only as good as $\hat T$, and it will happily exploit a model
+that's wrong — plans that look great in a flawed model fail in reality (model exploitation, a cousin of
+reward hacking from [[s11-m1-l1]]).
+
+**Long-horizon.** The compounding-error math of [[s3-m3-l2]] is the enemy: per-step reliability $p$ gives
+$p^n$ over $n$ steps, so long tasks demand decomposition ([[s4-m3-l1]]), checkpointing/recovery
+([[s10-m1-l1]]), memory ([[s5-m1-l1]]), and periodic re-planning rather than one long open loop.
+
+**Self-improvement** takes a few concrete forms in the literature: a **skill library** (solve a task,
+store the solution as a reusable skill, compose skills later — Voyager), **self-generated training data**
+(the agent produces and filters its own correct solutions to train on — self-taught reasoning), and
+**self-reflection/critique** at inference ([[s3-m2-l2]]). The hard part is avoiding a feedback loop that
+amplifies the agent's *errors* instead of its competence — self-training on your own mistakes degrades
+you, so a reliable **filter/verifier** ([[s9-m1-l1]]) is what separates self-improvement from
+self-corruption.
+
+<Callout variant="key" title="Planning in a learned model is only as good as the model">
+A world model lets an agent imagine consequences and plan without touching the real environment — hugely
+sample-efficient. But the planner optimizes against the <em>model</em>, so model error is exploitable:
+plans that look optimal in a flawed world model fail in reality. The same caveat governs self-improvement
+— improving on your own outputs works only when a trustworthy verifier filters out the bad ones, or you
+amplify your mistakes.
+</Callout>
+
+## Mathematical foundations
+
+Model-based planning computes a lookahead value using the learned model. For a one-step-then-continue
+plan, the value of taking first action $a$ in state $s$ is
+$$ Q(s,a)=\hat r(s,a)+\gamma\, V_{\hat T}^{\pi}\big(\hat T_s(s,a)\big), $$
+where $V_{\hat T}^{\pi}$ is the return of continuing under policy $\pi$ *inside the model*. Pick
+$\arg\max_a Q(s,a)$. In the lesson's toy, both `search` and `guess` eventually reach the solved state
+(reward 1), but `search` reaches it one step sooner, so discounting makes its imagined return
+$0.9$ versus `guess`'s $0.81$ — the planner prefers the shorter path purely from $\gamma<1$, which is how
+model-based planning encodes efficiency. The danger is formalized by the **simulation lemma**: if the
+learned model's transition/reward differs from the truth by $\varepsilon$ per step, the value error of a
+plevel-$H$ plan grows roughly like $O\!\big(\tfrac{\varepsilon}{(1-\gamma)^2}\big)$ (or $\sim \varepsilon H$
+over an $H$-step horizon) — errors **compound** with horizon, which is both why short-horizon model-based
+planning is reliable and why long imagined rollouts drift. Long-horizon reliability is the same
+$p^{\,n}$ decay from [[s3-m3-l2]]: this is the quantitative reason frontier long-horizon agents lean on
+decomposition, re-planning, and verification rather than a single long rollout.
+
+## Hands-on implementation
+
+A model-based planner: the agent holds a learned world model (transitions + rewards) and plans by
+imagining rollouts for each first action, choosing the highest imagined return — never touching the real
+environment. Watch it prefer `search` over `guess` because the discounted imagined return is higher.
+
+<CodeTutorial
+  title="Model-based planning via imagined rollouts"
+  exerciseId="world-model-planning"
+  language="python"
+  setup={`# No dependencies. The agent plans entirely inside its learned model of the world.`}
+  starter={`gamma = 0.9
+
+# Learned world model: model[(state, action)] = (next_state, reward)
+model = {
+    ("start", "search"): ("have_info", 0.0),
+    ("start", "guess"):  ("wrong", 0.0),
+    ("have_info", "answer"): ("solved", 1.0),
+    ("wrong", "search"): ("have_info", 0.0),
+}
+
+def imagine(state, policy, horizon):
+    # TODO: roll the model forward up to 'horizon' steps following policy,
+    #   summing discounted reward (discount starts at 1, multiplies by gamma each step).
+    #   Stop early if (state, policy[state]) is not in the model. Return the total.
+    raise NotImplementedError
+
+plan_policy = {"start": "search", "have_info": "answer", "wrong": "search"}
+
+print("imagined returns at 'start':")
+best_a, best_v = None, -1e9
+for a in ["search", "guess"]:
+    nxt, r = model[("start", a)]
+    v = r + gamma * imagine(nxt, plan_policy, horizon=3)
+    print("  first action '" + a + "': imagined return " + str(round(v, 4)))
+    if v > best_v:
+        best_a, best_v = a, v
+
+print("planner picks:", best_a, "with imagined return", round(best_v, 4))`}
+  solution={`gamma = 0.9
+
+model = {
+    ("start", "search"): ("have_info", 0.0),
+    ("start", "guess"):  ("wrong", 0.0),
+    ("have_info", "answer"): ("solved", 1.0),
+    ("wrong", "search"): ("have_info", 0.0),
+}
+
+def imagine(state, policy, horizon):
+    total, discount = 0.0, 1.0
+    for _ in range(horizon):
+        action = policy.get(state)
+        if (state, action) not in model:
+            break
+        nxt, r = model[(state, action)]
+        total += discount * r
+        discount *= gamma
+        state = nxt
+    return total
+
+plan_policy = {"start": "search", "have_info": "answer", "wrong": "search"}
+
+print("imagined returns at 'start':")
+best_a, best_v = None, -1e9
+for a in ["search", "guess"]:
+    nxt, r = model[("start", a)]
+    v = r + gamma * imagine(nxt, plan_policy, horizon=3)
+    print("  first action '" + a + "': imagined return " + str(round(v, 4)))
+    if v > best_v:
+        best_a, best_v = a, v
+
+print("planner picks:", best_a, "with imagined return", round(best_v, 4))`}
+  expectedOutput={`imagined returns at 'start':
+  first action 'search': imagined return 0.9
+  first action 'guess': imagined return 0.81
+planner picks: search with imagined return 0.9`}
+>
+The planner never acts in the real world — it simulates each first action inside the model and sums
+discounted imagined reward. `guess` detours through `wrong` then recovers via `search`, reaching `solved`
+one step later, so discounting drops its imagined return to 0.81 vs. `search`'s 0.9. That's model-based
+planning in miniature: Dreamer-style agents learn $\hat T$ from pixels and plan in imagination the same
+way — and inherit the same vulnerability to model error.
+</CodeTutorial>
+
+## Real-world applications
+
+World-model agents (the Dreamer line) learn a compact model of an environment and train a policy almost
+entirely in imagined rollouts, achieving strong sample efficiency on control and game benchmarks — a
+concrete demonstration that planning in a learned model works when the model is good. Self-improving
+agents appear as skill-library systems (an agent in an open-ended environment writes and reuses code
+skills, expanding what it can do — Voyager), self-generated-data training loops for reasoning, and
+inference-time self-critique ([[s3-m2-l2]]). Long-horizon capability is an active benchmark target
+(tasks requiring hundreds of coherent steps). Treat all of these as *live research*: results are often
+environment-specific, and the honest open problems — model error, error compounding over long horizons,
+and self-training that amplifies mistakes — are exactly the ones the math above predicts. Reading them
+critically is the skill of [[s11-m2-l2]].
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="World Models" source="Ha & Schmidhuber, 2018 (arXiv)" url="https://arxiv.org/abs/1803.10122">
+    The foundational demonstration that an agent can learn a compact generative model of its environment
+    and train/plan inside that imagined world.
+  </Resource>
+  <Resource kind="paper" title="Mastering Diverse Domains through World Models (DreamerV3)" source="Hafner et al., 2023 (arXiv)" url="https://arxiv.org/abs/2301.04104">
+    A general world-model agent that learns behaviors by planning in imagination across many domains —
+    the model-based planning of this lesson at scale.
+  </Resource>
+  <Resource kind="paper" title="Voyager: An Open-Ended Embodied Agent with Large Language Models" source="Wang et al., 2023 (arXiv)" url="https://arxiv.org/abs/2305.16291">
+    A self-improving LLM agent that builds a reusable skill library from its own successes — a concrete
+    form of learning from experience.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="hard" required={true} hints={["World model = learned dynamics; plan by imagined rollouts.", "What is the shared failure of model-based planning and self-improvement?"]} solution={"A world model is a learned model of the environment's dynamics, T̂(s,a) → (s', r): given a state and action it predicts the next state and reward. It lets the agent PLAN by imagined rollouts — from the current state, simulate each candidate action (and the policy's continuation) some horizon forward inside the model, sum the discounted imagined reward, and pick the first action of the best rollout — i.e. value-based lookahead (Stage 4) with learned rather than hand-specified dynamics. The big payoff is sample efficiency: imagined experience is free and fast, so the agent can 'practice' far more than real interaction allows (Dreamer-style learning in imagination). Self-improvement is the related frontier of agents getting better from their own experience: skill libraries (store a solved task as a reusable skill and compose later — Voyager), self-generated-and-filtered training data (self-taught reasoning), and inference-time self-critique/retry. The SHARED failure mode: both optimize against something that can be wrong. Model-based planning optimizes against the MODEL, so model error is exploitable — plans optimal in a flawed world model fail in reality (model exploitation, a cousin of reward hacking); and self-improvement that trains on the agent's own outputs amplifies its ERRORS unless a trustworthy verifier/filter removes the bad ones (self-training on mistakes degrades, rather than improves, the agent). So both only work with a reliable check on the thing being optimized against — an accurate model, or a trustworthy verifier."}>
+Define a world model and model-based planning via imagined rollouts, give the sample-efficiency benefit,
+and explain the failure mode shared by model-based planning and self-improvement (and what guards it).
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["Q(s,a)=r̂+γ·V inside the model; why search beats guess.", "Simulation lemma: value error ~ ε·H compounds with horizon."]} solution={"Model-based lookahead value: Q(s,a) = r̂(s,a) + γ·V^π_{T̂}(T̂(s,a)), the imagined reward of taking first action a plus the discounted return of continuing under policy π INSIDE the learned model; the planner picks argmax_a Q(s,a). In the toy, from 'start': 'search' → have_info (r=0) → answer → solved (r=1), so Q(search) = 0 + γ·(0 + γ·0 + ... effectively reaches reward 1 one step in) = 0.9; 'guess' → wrong (r=0) → search → have_info → answer → solved, reaching reward 1 one step LATER, so Q(guess) = 0.81. Both paths succeed, but discounting (γ=0.9<1) makes the shorter path worth more (0.9 > 0.81) — model-based planning encodes a preference for efficiency purely through γ. The simulation lemma bounds reliability: if the learned model's transition/reward differs from the truth by ε per step, the value error of a horizon-H plan grows roughly like O(ε/(1−γ)^2), or ~ε·H over an H-step rollout — errors COMPOUND with horizon. This is why short-horizon model-based planning is reliable while long imagined rollouts drift (small per-step model error accumulates), and it mirrors the p^n compounding-reliability decay of long-horizon execution: the quantitative reason frontier long-horizon agents use decomposition, periodic re-planning, and verification instead of one long open-loop rollout."}>
+Give the model-based lookahead value $Q(s,a)=\hat r+\gamma V_{\hat T}^\pi(\hat T(s,a))$, explain why the
+toy planner prefers `search` (0.9) over `guess` (0.81), and use the simulation-lemma intuition (value
+error $\sim\varepsilon H$) to explain why long imagined rollouts drift.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s11-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "A world model enables an agent to:",
+      options: [
+        "Store every past conversation verbatim",
+        "Imagine the consequences of actions (learned transitions + rewards) and plan by simulating rollouts, without touching the real environment",
+        "Avoid using any reward",
+        "Guarantee optimal actions",
+      ],
+      answer: 1,
+      explanation: "It's value-based lookahead with learned dynamics — hugely sample-efficient, but only as good as the model.",
+    },
+    {
+      prompt: "Why do long imagined rollouts in a learned model become unreliable?",
+      options: [
+        "The model runs out of memory",
+        "Per-step model error compounds with horizon (value error ~ ε·H), so small inaccuracies accumulate over many imagined steps",
+        "Discounting makes all actions equal",
+        "Rollouts are random",
+      ],
+      answer: 1,
+      explanation: "The simulation lemma: errors grow with horizon, which is why long-horizon agents decompose and re-plan rather than roll out once.",
+    },
+    {
+      prompt: "Self-improving agents (skill libraries, self-generated data) risk self-corruption unless:",
+      options: [
+        "They use a larger context window",
+        "A trustworthy verifier/filter removes bad outputs — otherwise training on one's own mistakes amplifies errors rather than competence",
+        "They never store skills",
+        "They disable discounting",
+      ],
+      answer: 1,
+      explanation: "Like model exploitation, improvement optimizes against a signal that must be reliable or it's gamed.",
+    },
+  ]}
+/>

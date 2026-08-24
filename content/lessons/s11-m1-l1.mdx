@@ -1,0 +1,220 @@
+## Intuitive explanation
+
+You've built agents by *prompting* a fixed model. The frontier question is different: can we **train** the
+model itself to be a better agent — to choose better actions, use tools more effectively, and recover
+from mistakes — by rewarding good *trajectories*? That's **agentic reinforcement learning**: treat the
+agent's behavior as a policy ([[s4-m2-l2]]), let it act, score the outcome, and nudge the policy toward
+whatever earned reward.
+
+The twist that makes it hard is the one you already met in [[s4-m2-l2]]: **credit assignment** under
+**sparse, delayed reward**. An agent might take fifteen steps — search, read, reason, call a tool,
+answer — and only learn at the very end whether it succeeded. Which of those fifteen actions deserve the
+credit (or blame)? RL's answer is the **return**: each action is credited with the (discounted) sum of
+all reward that followed it, so an early action that set up a later success gets rewarded too. This is
+the core idea behind RL-trained reasoning and tool-use models (RLHF-style training, and more recently
+RL that rewards correct final answers on reasoning tasks).
+
+## Technical deep dive
+
+**The RL framing of an agent.** The agent is a policy $\pi_\theta(a\mid s)$ — given a state (the
+conversation/context so far), a distribution over next actions (tokens, or tool calls). It acts to
+produce a **trajectory** $\tau=(s_0,a_0,r_0,\dots)$, and training adjusts $\theta$ to maximize expected
+return $J(\theta)=\mathbb E_\tau[\sum_t \gamma^t r_t]$.
+
+**Policy gradients / REINFORCE.** The workhorse update is
+$\nabla_\theta J=\mathbb E_\tau\!\big[\sum_t \nabla_\theta\log\pi_\theta(a_t\mid s_t)\,G_t\big]$: push up
+the log-probability of each action in proportion to the **return-to-go** $G_t$ that followed it. Positive
+return → that action becomes more likely; negative → less. Modern variants (PPO, used in RLHF; and
+newer critic-free schemes that normalize rewards across a group of sampled trajectories) add stability
+and reduce variance, but the credit-assignment skeleton is this.
+
+**Where the reward comes from — and the danger.** For reasoning/coding, reward can be a *verifier*
+(did the unit tests pass? is the final answer correct?) — cheap, objective, and the basis of recent
+RL-for-reasoning results. For open-ended quality, reward comes from a learned **reward model** trained
+on human preferences (RLHF). The catch is **reward hacking** ([[s4-m2-l2]]): the policy optimizes the
+*measured* reward, so any gap between the reward and what you actually want gets exploited — a verifier
+that can be gamed, a reward model with a blind spot. A large fraction of applied RL work is making the
+reward robust.
+
+<Callout variant="key" title="RL credits actions by the reward that follows them">
+The defining problem of training agents is credit assignment under sparse, delayed reward: when success
+is only known at the end, each earlier action is credited with the discounted return-to-go — the sum of
+future reward. That single idea (policy gradient × return) is what lets an agent learn that an early
+search was worth it because it led to a correct answer ten steps later. And whatever you make the reward,
+the policy will optimize <em>exactly that</em> — so reward design is where agentic RL lives or dies.
+</Callout>
+
+## Mathematical foundations
+
+The return-to-go from step $t$ is $G_t=\sum_{k\ge t}\gamma^{\,k-t}r_k$, computable in one backward pass:
+$G_t=r_t+\gamma G_{t+1}$. With a terminal-only reward $r=(0,0,1)$ and $\gamma=0.9$ this gives
+$G_2=1,\ G_1=0.9,\ G_0=0.81$ — the final success flows backward, discounted, to credit the earlier
+setup actions (and $\gamma<1$ makes nearer-to-reward actions get slightly more credit, encoding a
+preference for efficiency). The REINFORCE gradient
+$\nabla_\theta\log\pi_\theta(a\mid s)\,G_t$ for a softmax policy has the clean form
+$\big(\mathbf 1[a]-\pi_\theta(\cdot\mid s)\big)\,G_t$ in logit space: a positive return shifts probability
+mass *toward* the taken action by an amount proportional to $G_t$. The expectation is taken over
+sampled trajectories, so in practice you average this over a batch; the variance of that estimate is the
+central difficulty, which is why real methods subtract a **baseline** $b(s)$ (using the *advantage*
+$G_t-b(s)$ instead of $G_t$) — it leaves the gradient unbiased but dramatically lowers variance,
+speeding and stabilizing learning.
+
+## Hands-on implementation
+
+Credit assignment made concrete: compute the return-to-go for a sparse-reward trajectory, then do a
+single REINFORCE update to a 2-action softmax policy and watch the rewarded action's probability rise.
+Deterministic, pure Python — the mechanics the frontier methods scale up.
+
+<CodeTutorial
+  title="Return-to-go + one REINFORCE policy update"
+  exerciseId="agentic-rl"
+  language="python"
+  setup={`# No dependencies. A minimal, exact illustration of policy-gradient credit assignment.`}
+  starter={`import math
+
+gamma = 0.9
+rewards = [0.0, 0.0, 1.0]            # sparse: +1 only at the end
+
+def returns_to_go(rewards, gamma):
+    # TODO: G_t = r_t + gamma * G_{t+1}, filled in one backward pass. Return the list.
+    raise NotImplementedError
+
+G = returns_to_go(rewards, gamma)
+print("return-to-go per step:", [round(g, 4) for g in G])
+
+logits = [0.0, 0.0]                  # actions: "guess"=0, "use_tool"=1
+def softmax(z):
+    m = max(z); e = [math.exp(x - m) for x in z]; s = sum(e)
+    return [x / s for x in e]
+
+probs = softmax(logits)
+print("policy before:", [round(p, 4) for p in probs])
+
+lr, chosen = 0.1, 1
+grad_logpi = [(1 if i == chosen else 0) - probs[i] for i in range(2)]
+logits = [logits[i] + lr * G[0] * grad_logpi[i] for i in range(2)]
+probs_after = softmax(logits)
+print("policy after: ", [round(p, 4) for p in probs_after])
+print("P(use_tool) rose:", round(probs[1], 4), "->", round(probs_after[1], 4))`}
+  solution={`import math
+
+gamma = 0.9
+rewards = [0.0, 0.0, 1.0]
+
+def returns_to_go(rewards, gamma):
+    G, acc = [0.0] * len(rewards), 0.0
+    for t in range(len(rewards) - 1, -1, -1):
+        acc = rewards[t] + gamma * acc
+        G[t] = acc
+    return G
+
+G = returns_to_go(rewards, gamma)
+print("return-to-go per step:", [round(g, 4) for g in G])
+
+logits = [0.0, 0.0]
+def softmax(z):
+    m = max(z); e = [math.exp(x - m) for x in z]; s = sum(e)
+    return [x / s for x in e]
+
+probs = softmax(logits)
+print("policy before:", [round(p, 4) for p in probs])
+
+lr, chosen = 0.1, 1
+grad_logpi = [(1 if i == chosen else 0) - probs[i] for i in range(2)]
+logits = [logits[i] + lr * G[0] * grad_logpi[i] for i in range(2)]
+probs_after = softmax(logits)
+print("policy after: ", [round(p, 4) for p in probs_after])
+print("P(use_tool) rose:", round(probs[1], 4), "->", round(probs_after[1], 4))`}
+  expectedOutput={`return-to-go per step: [0.81, 0.9, 1.0]
+policy before: [0.5, 0.5]
+policy after:  [0.4798, 0.5202]
+P(use_tool) rose: 0.5 -> 0.5202`}
+>
+The sparse +1 flows backward as `[0.81, 0.9, 1.0]`, so even the first action is credited 0.81 for leading
+to the eventual success. The REINFORCE update uses that return to push `use_tool`'s probability from 0.50
+to 0.52 — one small, exact step of the same mechanism that, scaled to billions of parameters and millions
+of trajectories with a baseline and PPO-style clipping, trains frontier reasoning and tool-use agents.
+</CodeTutorial>
+
+## Real-world applications
+
+RL is behind much of what makes current models good agents. **RLHF** (reward model from human
+preferences, optimized with PPO) aligned instruction-following models. More recently, **RL with
+verifiable rewards** — rewarding correct final answers on math/coding where a checker gives ground
+truth — has driven large gains in multi-step reasoning, precisely because a verifier sidesteps the
+reward-model-gaming problem for tasks with objective answers. Research frontiers include RL directly over
+*tool-use trajectories* (rewarding good sequences of tool calls, not just final text), better credit
+assignment over long horizons, and defending against reward hacking as the policy gets more capable at
+finding loopholes. The open problems are credit assignment at scale and reward robustness — the same two
+issues this lesson's toy makes visible.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Training language models to follow instructions with human feedback (InstructGPT)" source="Ouyang et al., 2022 (arXiv)" url="https://arxiv.org/abs/2203.02155">
+    The RLHF recipe — reward model from human preferences, optimized with PPO — that turned base models
+    into instruction-following assistants.
+  </Resource>
+  <Resource kind="paper" title="DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via RL" source="DeepSeek-AI, 2025 (arXiv)" url="https://arxiv.org/abs/2501.12948">
+    RL with verifiable rewards for multi-step reasoning — a recent demonstration that rewarding correct
+    final answers trains strong reasoning behavior.
+  </Resource>
+  <Resource kind="book" title="Reinforcement Learning: An Introduction (2nd ed.)" source="Sutton & Barto" url="http://incompleteideas.net/book/the-book.html">
+    The canonical RL text — policy gradients, returns, baselines/advantage, and credit assignment from
+    first principles.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="hard" required={true} hints={["Sparse delayed reward; credit via return-to-go.", "Where does reward come from, and what is reward hacking?"]} solution={"Agentic RL treats the agent as a policy π_θ(a|s) and trains θ to maximize expected discounted return J(θ)=E_τ[Σ γ^t r_t] by acting, scoring trajectories, and nudging the policy toward what earned reward. The defining difficulty is credit assignment under sparse, delayed reward: an agent may take many steps (search, read, reason, call a tool, answer) and only learn success at the very end, so which actions deserve credit is unclear. RL's answer is the return-to-go G_t = Σ_{k≥t} γ^(k-t) r_k (computed backward as G_t = r_t + γ G_{t+1}): each action is credited with the discounted sum of all reward that followed it, so an early action that set up a later success is rewarded too, and γ<1 slightly favors nearer-to-reward (more efficient) actions. The policy-gradient/REINFORCE update pushes up log π_θ(a_t|s_t) in proportion to G_t (modern variants PPO/group-normalized add variance reduction and stability, and a baseline b(s) gives the advantage G_t − b(s), lowering variance while staying unbiased). Reward comes from either a VERIFIER (did tests pass / is the final answer correct — cheap, objective, the basis of recent RL-for-reasoning) or a learned REWARD MODEL trained on human preferences (RLHF, for open-ended quality). Reward hacking is the central danger: the policy optimizes the MEASURED reward exactly, so any gap between the reward and what you actually want is exploited (a gameable verifier, a reward model's blind spot) — so making the reward robust is where applied agentic RL lives or dies."}>
+Explain the RL framing of an agent, how return-to-go solves credit assignment under sparse delayed
+reward, the two sources of reward signal (verifier vs. learned reward model), and what reward hacking is.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["G_t = r_t + γ G_{t+1}; the REINFORCE softmax gradient is (1[a]−π)G_t.", "Why subtract a baseline?"]} solution={"Return-to-go: G_t = Σ_{k≥t} γ^(k-t) r_k, computed in one backward pass via G_t = r_t + γ G_{t+1}. For r=(0,0,1), γ=0.9: G_2 = 1; G_1 = 0 + 0.9·1 = 0.9; G_0 = 0 + 0.9·0.9 = 0.81 — the terminal success flows backward discounted to credit the setup actions, and γ<1 gives nearer actions slightly more credit (an efficiency preference). REINFORCE gradient: ∇_θ J = E_τ[Σ_t ∇_θ log π_θ(a_t|s_t) G_t]. For a softmax policy over logits, ∇ log π_θ(a|s) = 1[a] − π_θ(·|s) (one-hot minus the probability vector), so the per-step update in logit space is (1[a] − π)·G_t: a positive return shifts probability mass toward the taken action by an amount proportional to G_t. Concretely with π=[0.5,0.5], chosen action 1, G_0=0.81, lr=0.1: Δlogits = 0.1·0.81·([0,1]−[0.5,0.5]) = 0.081·[−0.5,0.5] = [−0.0405,0.0405], and softmax of the new logits gives ≈[0.480, 0.520] — P(action 1) rises 0.50→0.52. Baseline/advantage: the gradient is an expectation estimated from sampled trajectories, and its VARIANCE is the main obstacle; subtracting a state-dependent baseline b(s) and using the advantage G_t − b(s) instead of G_t leaves the gradient UNBIASED (because E[∇log π · b(s)] = 0) while dramatically reducing variance, which speeds and stabilizes learning — this is why PPO and actor-critic methods use a value-function baseline."}>
+Compute the return-to-go for $r=(0,0,1)$, $\gamma=0.9$; give the REINFORCE softmax gradient
+$(\mathbf 1[a]-\pi)\,G_t$ and the resulting probability shift for the lesson's update; and explain why
+subtracting a baseline (using the advantage) reduces variance without biasing the gradient.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s11-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "In agentic RL, the return-to-go G_t credits an action with:",
+      options: [
+        "Only the immediate reward r_t",
+        "The discounted sum of all reward that follows it, G_t = r_t + γ·G_{t+1} — so early actions that lead to later success get credit",
+        "The reward of the first action only",
+        "A fixed constant",
+      ],
+      answer: 1,
+      explanation: "This is how RL solves credit assignment under sparse, delayed reward; γ<1 slightly favors nearer-to-reward actions.",
+    },
+    {
+      prompt: "Reward hacking refers to:",
+      options: [
+        "Stealing the reward model weights",
+        "The policy optimizing the measured reward exactly, exploiting any gap between the reward and what you actually want (a gameable verifier or reward-model blind spot)",
+        "Retrying failed episodes",
+        "A faster optimizer",
+      ],
+      answer: 1,
+      explanation: "Whatever you reward is what you get — so making the reward robust is the central applied problem.",
+    },
+    {
+      prompt: "Real policy-gradient methods subtract a baseline (use the advantage G_t − b(s)) because:",
+      options: [
+        "It biases the gradient toward safer actions",
+        "It leaves the gradient unbiased while greatly reducing its variance, stabilizing and speeding learning",
+        "It removes the need for reward",
+        "It makes the policy deterministic",
+      ],
+      answer: 1,
+      explanation: "Variance of the sampled gradient is the core difficulty; a baseline is the standard, unbiased fix.",
+    },
+  ]}
+/>
