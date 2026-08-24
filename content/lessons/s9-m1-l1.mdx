@@ -1,0 +1,250 @@
+## Intuitive explanation
+
+Before you can trust an agent, you have to **measure** it — and agents are harder to measure than a
+classifier. A classifier's output is a label you compare to a gold label; an agent produces a
+*trajectory* (a sequence of tool calls and reasoning) ending in a free-form answer, and "correct" is
+often a matter of degree. So agent evaluation uses three complementary rulers:
+
+- **Deterministic metrics** — exact-match, numeric tolerance, did-it-call-the-right-tool, did-the-final
+  state satisfy a check. Cheap, objective, perfectly repeatable. Use them wherever the answer *can* be
+  checked mechanically.
+- **Human judgment** — a person rates quality on a rubric. The gold standard for nuance, but slow and
+  expensive, so you can't run it on every change.
+- **LLM-as-a-judge** — a model scores the output against a rubric, approximating human judgment at
+  machine speed and cost. Powerful, but only trustworthy once you've **calibrated** it against human
+  labels and know its agreement rate.
+
+The engineering skill is knowing which ruler to use where, and never trusting an LLM judge you haven't
+checked against humans.
+
+## Technical deep dive
+
+**Pick metrics that match the task.** For an agent, the useful signals are usually:
+
+- **Task success rate** — fraction of cases where the final answer/state is correct (the headline
+  number). Define "correct" with a deterministic check whenever possible.
+- **Tool-call accuracy** — did the agent call the right tools? Treat the set of tools it *should* have
+  used vs. the set it *did* use as a retrieval problem and score precision/recall/**F1** — this catches
+  both missing a needed tool and calling spurious ones ([[s6-m1-l1]]).
+- **Efficiency / cost** — steps, tokens, latency, dollars per task ([[s3-m3-l2]]). An agent that's right
+  but takes 30 steps is a different product than one that's right in 3.
+
+**LLM-as-a-judge** is used when quality is subjective (helpfulness, faithfulness, style). You give a
+judge model the input, the agent's output, and a rubric, and it returns a score and rationale. Two
+disciplines make it trustworthy: (1) a *clear rubric* with anchored levels (what a 1 vs. a 5 means), and
+(2) **calibration** — run the judge on a set that also has human scores and measure agreement. If the
+judge disagrees with humans, fix the rubric (or don't use it) before trusting it on new data.
+
+<Callout variant="warning" title="Never trust an uncalibrated judge">
+An LLM judge that you haven't compared against human labels is an opinion of unknown quality. It can be
+systematically biased (toward longer answers, toward its own writing style, toward agreeing with the
+prompt). Always report the judge-human agreement rate alongside any judge-based metric — a score from a
+judge with 50% agreement is close to a coin flip.
+</Callout>
+
+**Combine the rulers.** The production pattern is a layered eval: deterministic checks gate the
+mechanically-checkable parts (did it return valid JSON? right tool? number within tolerance?), the LLM
+judge scores the subjective parts at scale, and a small human-labeled set calibrates the judge and
+serves as the ground truth you trust most. Deterministic where you can, judged where you must,
+human-calibrated always.
+
+## Mathematical foundations
+
+For tool-call accuracy, treat the gold tool set $G$ and the used tool set $U$ as sets and compute
+$$ \text{precision}=\frac{|U\cap G|}{|U|},\quad \text{recall}=\frac{|U\cap G|}{|G|},\quad F_1=\frac{2PR}{P+R}. $$
+F1 is the right summary because precision alone rewards doing nothing (call no tools, never be wrong)
+and recall alone rewards calling everything; their harmonic mean penalizes both failure modes.
+
+For judge calibration, with judge scores $j_i$ and human scores $h_i$ over $n$ cases, two simple
+agreement statistics are **exact agreement** $\frac1n\sum_i \mathbb 1[j_i=h_i]$ and **within-1
+agreement** $\frac1n\sum_i \mathbb 1[|j_i-h_i|\le 1]$ (more forgiving on a 1–5 scale, where off-by-one is
+often acceptable). For a stricter, chance-corrected measure you'd use Cohen's $\kappa=\frac{p_o-p_e}{1-p_e}$,
+where $p_o$ is observed agreement and $p_e$ is agreement expected by chance — $\kappa$ near 1 is strong,
+near 0 is chance-level. The headline task-success rate is just a sample mean $\hat p=\frac1n\sum_i s_i$;
+remember it has a confidence interval (roughly $\pm 1.96\sqrt{\hat p(1-\hat p)/n}$), so a jump from 0.80
+to 0.82 on $n=50$ cases is almost certainly noise.
+
+## Hands-on implementation
+
+A small eval harness: deterministic exact-match for task success, F1 for tool-call accuracy, and a
+mock LLM-judge that we then *calibrate* against human scores. The mock judge is a deterministic
+stand-in so the numbers are reproducible; a real judge swaps in a model call with a rubric.
+
+<CodeTutorial
+  title="Deterministic metrics + a calibrated LLM-as-judge"
+  exerciseId="eval-harness"
+  language="python"
+  setup={`# No dependencies. The "judge" is a deterministic stand-in for a model-based judge.`}
+  starter={`from statistics import mean
+
+cases = [
+    {"id": 1, "pred": "paris",   "gold": "paris",   "tools_used": ["search"],         "tools_gold": ["search"]},
+    {"id": 2, "pred": "2000000", "gold": "2000000", "tools_used": ["calc"],           "tools_gold": ["calc"]},
+    {"id": 3, "pred": "blue",    "gold": "green",   "tools_used": ["search", "calc"], "tools_gold": ["search"]},
+    {"id": 4, "pred": "yes",     "gold": "yes",     "tools_used": [],                 "tools_gold": ["search"]},
+]
+
+def exact_match(pred, gold):
+    return pred.strip().lower() == gold.strip().lower()
+
+def tool_f1(used, gold):
+    # TODO: treat used/gold as sets; return F1 of precision and recall.
+    # If both are empty, return 1.0. If precision+recall == 0, return 0.0.
+    raise NotImplementedError
+
+success = [exact_match(c["pred"], c["gold"]) for c in cases]
+f1s = [tool_f1(c["tools_used"], c["tools_gold"]) for c in cases]
+print("task success rate:", round(sum(success) / len(cases), 3))
+print("mean tool-call F1:", round(mean(f1s), 3))
+
+def mock_judge(pred, gold):
+    # stand-in for an LLM judge on a 1-5 rubric
+    if pred.strip().lower() == gold.strip().lower():
+        return 5
+    if set(pred.lower()) & set(gold.lower()):
+        return 3
+    return 1
+
+human_scores = [5, 5, 1, 3]
+judge_scores = [mock_judge(c["pred"], c["gold"]) for c in cases]
+print("judge scores:", judge_scores)
+print("human scores:", human_scores)
+
+# TODO: compute exact agreement and within-1 agreement between judge and human.
+exact_agree = None
+within1 = None
+print("judge-human exact agreement:", round(exact_agree, 3))
+print("judge-human within-1 agreement:", round(within1, 3))`}
+  solution={`from statistics import mean
+
+cases = [
+    {"id": 1, "pred": "paris",   "gold": "paris",   "tools_used": ["search"],         "tools_gold": ["search"]},
+    {"id": 2, "pred": "2000000", "gold": "2000000", "tools_used": ["calc"],           "tools_gold": ["calc"]},
+    {"id": 3, "pred": "blue",    "gold": "green",   "tools_used": ["search", "calc"], "tools_gold": ["search"]},
+    {"id": 4, "pred": "yes",     "gold": "yes",     "tools_used": [],                 "tools_gold": ["search"]},
+]
+
+def exact_match(pred, gold):
+    return pred.strip().lower() == gold.strip().lower()
+
+def tool_f1(used, gold):
+    used_s, gold_s = set(used), set(gold)
+    if not used_s and not gold_s:
+        return 1.0
+    tp = len(used_s & gold_s)
+    prec = tp / len(used_s) if used_s else 0.0
+    rec = tp / len(gold_s) if gold_s else 0.0
+    return 0.0 if prec + rec == 0 else 2 * prec * rec / (prec + rec)
+
+success = [exact_match(c["pred"], c["gold"]) for c in cases]
+f1s = [tool_f1(c["tools_used"], c["tools_gold"]) for c in cases]
+print("task success rate:", round(sum(success) / len(cases), 3))
+print("mean tool-call F1:", round(mean(f1s), 3))
+
+def mock_judge(pred, gold):
+    if pred.strip().lower() == gold.strip().lower():
+        return 5
+    if set(pred.lower()) & set(gold.lower()):
+        return 3
+    return 1
+
+human_scores = [5, 5, 1, 3]
+judge_scores = [mock_judge(c["pred"], c["gold"]) for c in cases]
+print("judge scores:", judge_scores)
+print("human scores:", human_scores)
+
+exact_agree = mean(1 if j == h else 0 for j, h in zip(judge_scores, human_scores))
+within1 = mean(1 if abs(j - h) <= 1 else 0 for j, h in zip(judge_scores, human_scores))
+print("judge-human exact agreement:", round(exact_agree, 3))
+print("judge-human within-1 agreement:", round(within1, 3))`}
+  expectedOutput={`task success rate: 0.75
+mean tool-call F1: 0.667
+judge scores: [5, 5, 3, 5]
+human scores: [5, 5, 1, 3]
+judge-human exact agreement: 0.5
+judge-human within-1 agreement: 0.5`}
+>
+Deterministic metrics give repeatable headline numbers (75% success, 0.667 tool F1 — case 3 called a
+spurious `calc`, case 4 skipped a needed `search`). The judge, by contrast, only agrees with humans half
+the time — it over-scores cases 3 and 4. That 50% agreement is the signal that this judge is *not yet
+trustworthy*: you'd fix the rubric before relying on its scores, which is exactly why calibration is
+non-negotiable.
+</CodeTutorial>
+
+## Real-world applications
+
+Every serious agent team runs a layered eval like this in CI: a fixed suite of cases with deterministic
+checks on the mechanical parts, an LLM judge for the subjective parts, and a human-labeled slice that
+both calibrates the judge and acts as the trusted ground truth. Public agent benchmarks (AgentBench,
+τ-bench, SWE-bench and friends) are deterministic-check suites for exactly this reason — they make
+"success" mechanically verifiable so results are comparable. The LLM-as-judge pattern powers large-scale
+evals (MT-Bench, Chatbot Arena-style judging) where human rating every sample is infeasible — but the
+reputable ones always report judge-human agreement. The discipline is the same at every scale:
+deterministic where you can, judged where you must, human-calibrated always.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena" source="Zheng et al., 2023 (arXiv)" url="https://arxiv.org/abs/2306.05685">
+    The reference study on using strong LLMs as judges — agreement with human preferences, and the
+    biases (position, verbosity, self-enhancement) you must calibrate for.
+  </Resource>
+  <Resource kind="paper" title="AgentBench: Evaluating LLMs as Agents" source="Liu et al., 2023 (arXiv)" url="https://arxiv.org/abs/2308.03688">
+    A multi-environment benchmark with deterministic success checks — a model for how to make agent
+    "success" mechanically verifiable and comparable.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Three rulers: deterministic, human, LLM-judge.", "Which is cheap/objective, which is gold-standard, which scales?"]} solution={"Agent evaluation uses three complementary rulers. (1) Deterministic metrics — exact-match, numeric tolerance, tool-call correctness, final-state checks: cheap, objective, perfectly repeatable; use them wherever the answer can be checked mechanically (headline task-success rate, tool-call F1, cost/steps). (2) Human judgment — a person scores on a rubric: the gold standard for nuanced/subjective quality, but slow and expensive, so you run it only on a small slice. (3) LLM-as-a-judge — a model scores against a rubric: approximates human judgment at machine speed/cost so it scales to every sample, but is only trustworthy once calibrated against human labels. The layered production pattern: deterministic checks gate the mechanically-checkable parts, the LLM judge scores the subjective parts at scale, and a small human-labeled set BOTH calibrates the judge (report judge-human agreement) AND serves as the most-trusted ground truth. Rule of thumb: deterministic where you can, judged where you must, human-calibrated always — and never trust an uncalibrated judge, since it can be systematically biased (verbosity, position, self-preference)."}>
+Name the three rulers used to evaluate agents, state the trade-off of each, and describe how a layered
+eval combines them.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["F1 = 2PR/(P+R) with P=|U∩G|/|U|, R=|U∩G|/|G|.", "Why not precision or recall alone?"]} solution={"Treat the used tool set U and gold tool set G as sets. Precision P = |U∩G|/|U| (of the tools you called, how many were right), recall R = |U∩G|/|G| (of the tools you should have called, how many you called), and F1 = 2PR/(P+R), their harmonic mean. Worked example — case 3: U={search,calc}, G={search}, so |U∩G|=1, P=1/2=0.5, R=1/1=1.0, F1 = 2(0.5)(1.0)/(0.5+1.0) = 1.0/1.5 = 0.667. Case 4: U={}, G={search}, so P=0, R=0, F1=0.0 (missed a needed tool). Cases 1 and 2 are exact, F1=1.0 each. Mean = (1.0+1.0+0.667+0.0)/4 = 0.667. Why F1 rather than precision or recall alone: precision alone is maximized by calling NO tools (you're never wrong about a tool you didn't call), and recall alone is maximized by calling EVERY tool (you'll include all the right ones); each single metric has a degenerate way to score high. F1's harmonic mean is low unless BOTH are high, so it simultaneously penalizes calling spurious tools (hurts precision) and missing needed tools (hurts recall) — the two failure modes you actually care about."}>
+Define tool-call precision, recall, and F1 as set operations, compute F1 for a case where the agent
+called `{search, calc}` but should have called only `{search}`, and explain why F1 is preferred over
+precision or recall alone.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s9-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "Why must you calibrate an LLM-as-a-judge before trusting its scores?",
+      options: [
+        "To make it run faster",
+        "Because an uncalibrated judge has unknown agreement with humans and can be systematically biased (verbosity, position, self-preference)",
+        "Because judges cannot read rubrics",
+        "To reduce the context window",
+      ],
+      answer: 1,
+      explanation: "Always report judge-human agreement; a judge at 50% agreement is close to a coin flip and must not be trusted.",
+    },
+    {
+      prompt: "Tool-call accuracy is best summarized with F1 rather than precision or recall alone because:",
+      options: [
+        "F1 is always higher",
+        "Precision alone rewards calling no tools and recall alone rewards calling every tool; F1 penalizes both missing and spurious calls",
+        "Recall is impossible to compute",
+        "F1 ignores the gold set",
+      ],
+      answer: 1,
+      explanation: "The harmonic mean is low unless both precision and recall are high, catching both failure modes.",
+    },
+    {
+      prompt: "The recommended layered eval strategy is:",
+      options: [
+        "Use only an LLM judge for everything",
+        "Deterministic checks for mechanically-checkable parts, an LLM judge for subjective parts at scale, and a human-labeled set to calibrate the judge and serve as trusted ground truth",
+        "Only human review, on every sample",
+        "Only task success rate, ignoring tools and cost",
+      ],
+      answer: 1,
+      explanation: "Deterministic where you can, judged where you must, human-calibrated always.",
+    },
+  ]}
+/>

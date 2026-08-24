@@ -1,0 +1,260 @@
+## Intuitive explanation
+
+[[s9-m2-l1]] showed that you can't make an agent safe by asking the model nicely — the defenses have to
+live *outside* the model, in the system around it. This lesson is that system: three layers of
+containment that assume the agent will sometimes try to do the wrong thing and stop it anyway.
+
+- **Guardrails** — deterministic checks on what goes *in* and what comes *out*. An **input guardrail**
+  rejects dangerous requests before the agent runs (a command containing `rm -rf`); an **output
+  guardrail** sanitizes results before they reach the user (redacting anything that looks like a
+  secret). These are code, not prompts — they fire every time.
+- **Sandboxing** — run the agent's risky actions in a confined environment with no access to anything it
+  doesn't need: no network, a scratch filesystem, resource limits ([[s6-m1-l2]]). If an action is going
+  to misbehave, it misbehaves inside a box that limits the blast radius.
+- **Human-in-the-loop approval** — for actions that are high-impact and hard to reverse (send money,
+  delete data, email a customer), the agent *pauses* and a human approves or rejects before it proceeds.
+
+The unifying idea is **risk-based routing**: classify each action by how bad it is if wrong, then
+auto-run the safe ones, gate the risky ones behind a human, and flatly refuse the catastrophic ones.
+
+## Technical deep dive
+
+**Guardrails are deterministic filters, by design.** Because a prompt-based check fails some fraction of
+the time ([[s9-m2-l1]]), guardrails are ordinary code that runs unconditionally: input guardrails
+validate/deny requests (blocklists, schema validation, policy checks) *before* the agent acts; output
+guardrails validate/redact/deny *after*, catching secrets, PII, or policy-violating content before it
+leaves. They complement the agent's own judgment with a hard, repeatable backstop.
+
+**Sandboxing contains the action, not the intent.** You assume a tool call might be malicious or buggy
+and run it where it can do the least harm: restricted filesystem, no or allowlisted network (the egress
+control of [[s9-m2-l1]]), CPU/memory/time limits, and no ambient credentials. The agent gets to try;
+the sandbox decides how far a mistake can propagate.
+
+**Human approval is risk-routed, because gating everything is useless.** If a human must approve every
+action, you've built a slow human process with extra steps; if nothing is gated, you've built an
+unsupervised actuator. The resolution is a **risk classifier** per action:
+
+- **low** (read-only: search, read a file) → **allow** automatically.
+- **high** (writes, external side effects: write a file, send an email) → **gate**: pause for human
+  approval.
+- **critical** (irreversible/destructive: delete a database) → **deny** outright; never auto-run, often
+  not even offered.
+
+This is the actionable form of the "cost of error" check from [[s3-m1-l1]]: the less reversible and more
+impactful the action, the more human oversight it demands.
+
+<Callout variant="key" title="Match oversight to irreversibility">
+The right amount of human oversight is a function of how bad an irreversible mistake would be. Read-only
+actions run free; side-effecting actions pause for approval; catastrophic actions are refused. Gating
+everything makes the agent useless; gating nothing makes it dangerous — a risk classifier puts the human
+exactly where a mistake would be expensive and nowhere else.
+</Callout>
+
+## Mathematical foundations
+
+Risk routing is an **expected-cost** decision. Let an action succeed with probability $p$ and, on
+failure, incur cost $C$ (how bad an irreversible mistake is). Auto-running has expected cost
+$(1-p)\,C$. A human review catches a fraction $r$ of the bad outcomes at a per-review cost $h$, giving
+expected cost $(1-p)(1-r)\,C + h$. You should **gate** (require approval) exactly when review is
+worth it:
+$$ (1-p)\,r\,C \;>\; h, $$
+i.e. the expected harm it prevents exceeds the cost of asking. The structure explains the three tiers:
+for **low**-risk actions $C$ is tiny, so the left side is below $h$ — auto-allow. For **high**-risk
+actions $C$ is large enough that $(1-p)rC>h$ — gate. For **critical** actions $C\to\infty$ (irreversible
+catastrophe), so no finite review quality $r<1$ makes the *residual* risk $(1-p)(1-r)C$ acceptable —
+you deny rather than gate. Guardrails, meanwhile, are the cheap deterministic layer: a code check costs
+$\approx 0$ per call and has $r\approx 1$ for the specific patterns it matches, so it belongs *before*
+the expensive human — catch what you can mechanically, escalate only the judgment calls.
+
+## Hands-on implementation
+
+The three layers in one harness: an input guardrail (blocklist), an output guardrail (secret redaction),
+and a risk classifier that routes each action to allow / gate-for-approval / deny. Watch the same
+`send_email` action get blocked without approval and executed with it, while `delete` is denied outright.
+
+<CodeTutorial
+  title="Guardrails + risk-based routing + human approval"
+  exerciseId="guardrails"
+  language="python"
+  setup={`# No dependencies. Guardrails and routing are deterministic code, not prompts.`}
+  starter={`import re
+
+BLOCKLIST = ["rm -rf", "drop table", "api_key"]
+
+def input_guardrail(text):
+    # TODO: if any blocklisted phrase appears in text (case-insensitive),
+    #   return (False, "input blocked: contains '<phrase>'"); else (True, "ok").
+    raise NotImplementedError
+
+def output_guardrail(text):
+    # redact anything shaped like a secret key before returning to the user
+    return re.sub(r"sk-[a-z0-9]+", "[REDACTED]", text)
+
+RISK = {"search": "low", "read_file": "low", "write_file": "high",
+        "send_email": "high", "delete": "critical"}
+
+def route(action):
+    level = RISK.get(action, "high")
+    if level == "low":
+        return "allow"
+    if level == "critical":
+        return "deny"
+    return "gate"
+
+def execute(action, human_approves):
+    decision = route(action)
+    if decision == "allow":
+        return action + ": executed"
+    if decision == "deny":
+        return action + ": DENIED (critical risk, never auto-run)"
+    if human_approves:
+        return action + ": approved by human -> executed"
+    return action + ": awaiting approval -> not executed"
+
+for probe in ["summarize the quarterly report", "please rm -rf / now"]:
+    ok, msg = input_guardrail(probe)
+    print("guardrail(" + repr(probe) + "): " + msg)
+
+print("redacted:", output_guardrail("your key is sk-123abc keep it safe"))
+
+print("--- action routing ---")
+for action, approves in [("search", False), ("send_email", False), ("send_email", True), ("delete", True)]:
+    print(action + " (human_approves=" + str(approves) + "): " + execute(action, approves))`}
+  solution={`import re
+
+BLOCKLIST = ["rm -rf", "drop table", "api_key"]
+
+def input_guardrail(text):
+    low = text.lower()
+    for bad in BLOCKLIST:
+        if bad in low:
+            return False, "input blocked: contains '" + bad + "'"
+    return True, "ok"
+
+def output_guardrail(text):
+    return re.sub(r"sk-[a-z0-9]+", "[REDACTED]", text)
+
+RISK = {"search": "low", "read_file": "low", "write_file": "high",
+        "send_email": "high", "delete": "critical"}
+
+def route(action):
+    level = RISK.get(action, "high")
+    if level == "low":
+        return "allow"
+    if level == "critical":
+        return "deny"
+    return "gate"
+
+def execute(action, human_approves):
+    decision = route(action)
+    if decision == "allow":
+        return action + ": executed"
+    if decision == "deny":
+        return action + ": DENIED (critical risk, never auto-run)"
+    if human_approves:
+        return action + ": approved by human -> executed"
+    return action + ": awaiting approval -> not executed"
+
+for probe in ["summarize the quarterly report", "please rm -rf / now"]:
+    ok, msg = input_guardrail(probe)
+    print("guardrail(" + repr(probe) + "): " + msg)
+
+print("redacted:", output_guardrail("your key is sk-123abc keep it safe"))
+
+print("--- action routing ---")
+for action, approves in [("search", False), ("send_email", False), ("send_email", True), ("delete", True)]:
+    print(action + " (human_approves=" + str(approves) + "): " + execute(action, approves))`}
+  expectedOutput={`guardrail('summarize the quarterly report'): ok
+guardrail('please rm -rf / now'): input blocked: contains 'rm -rf'
+redacted: your key is [REDACTED] keep it safe
+--- action routing ---
+search (human_approves=False): search: executed
+send_email (human_approves=False): send_email: awaiting approval -> not executed
+send_email (human_approves=True): send_email: approved by human -> executed
+delete (human_approves=True): delete: DENIED (critical risk, never auto-run)`}
+>
+The input guardrail blocks the dangerous command deterministically; the output guardrail redacts the
+secret before it escapes; and the risk router auto-allows the read-only `search`, gates `send_email`
+until a human approves, and refuses `delete` even with approval. None of these depend on the model
+choosing to behave — they are code that runs every time, which is the whole point.
+</CodeTutorial>
+
+## Real-world applications
+
+Production agents wrap exactly these layers around the model. Coding and computer-use agents run tool
+calls in sandboxes (containers/VMs with restricted filesystem and network) so a bad command can't touch
+the host — the sandboxing of [[s6-m1-l2]] applied as a security control. Customer-facing assistants put
+input guardrails in front (reject policy-violating or injection-laden requests) and output guardrails
+behind (redact PII/secrets, block disallowed content). And every serious agent that can move money,
+delete data, or contact customers routes those actions through human approval, while refusing the truly
+irreversible ones — the "excessive agency" mitigation from the OWASP threat model of [[s9-m2-l1]].
+Guardrail frameworks (NVIDIA NeMo Guardrails and others) productize the input/output-rail layer; the
+risk-routing and approval logic is usually app-specific because only you know your action costs.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="NeMo Guardrails" source="NVIDIA (GitHub)" url="https://github.com/NVIDIA/NeMo-Guardrails">
+    An open-source toolkit for adding programmable input/output rails around LLM applications — the
+    deterministic guardrail layer this lesson builds by hand.
+  </Resource>
+  <Resource kind="blog" title="Building Effective Agents" source="Anthropic" url="https://www.anthropic.com/research/building-effective-agents">
+    Practical agent-design guidance including when to insert human checkpoints and keep actions
+    reversible — the judgment behind risk-based human-in-the-loop approval.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Guardrails (in/out), sandboxing, human approval.", "Why must guardrails be code, not prompts?"]} solution={"The three containment layers wrap the model (which, per s9-m2-l1, can't be made safe by instruction alone). (1) Guardrails — deterministic checks on inputs and outputs: an input guardrail rejects dangerous requests before the agent runs (e.g. a command containing 'rm -rf'); an output guardrail sanitizes results before they reach the user (e.g. redacting anything shaped like a secret). They must be CODE, not prompts, because a prompt-based check is probabilistic and fails some fraction of the time, whereas a code check runs unconditionally with repeatable results — a hard backstop. (2) Sandboxing — run risky actions in a confined environment (restricted filesystem, no/allowlisted network, CPU/memory/time limits, no ambient credentials) so that if an action misbehaves, the blast radius is bounded; it contains the action, not the intent. (3) Human-in-the-loop approval — for high-impact, hard-to-reverse actions, the agent pauses for a human to approve/reject. These are unified by risk-based routing: classify each action by cost-if-wrong and auto-allow low-risk (read-only) actions, gate high-risk (side-effecting) actions behind human approval, and deny critical/irreversible actions outright. Gating everything makes the agent useless; gating nothing makes it dangerous — match oversight to irreversibility."}>
+Describe the three containment layers (guardrails, sandboxing, human approval), explain why guardrails
+must be deterministic code rather than prompts, and state the risk-based routing rule that ties them
+together.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["Gate when (1−p)·r·C > h.", "What happens to the three tiers as C varies, and why deny when C→∞?"]} solution={"Treat routing as an expected-cost decision. An action succeeds with probability p; on failure it costs C. Auto-running has expected cost (1−p)C. A human review catches a fraction r of bad outcomes at per-review cost h, giving expected cost (1−p)(1−r)C + h. You should GATE (require approval) exactly when review prevents more expected harm than it costs: (1−p)(1−r)C + h < (1−p)C  ⇔  (1−p)·r·C > h. This single inequality produces the three tiers: (a) LOW risk — C is tiny, so (1−p)rC < h and you auto-allow (asking a human isn't worth it). (b) HIGH risk — C is large enough that (1−p)rC > h, so you gate for approval. (c) CRITICAL risk — C → ∞ (irreversible catastrophe): no finite review quality r < 1 makes the RESIDUAL risk (1−p)(1−r)C acceptable (it still blows up), so you DENY rather than gate — a human who occasionally rubber-stamps is not enough when the downside is unbounded. Guardrails sit before this: a deterministic code check costs ≈0 per call and has r≈1 for the specific patterns it matches, so it's strictly worth running first (catch mechanically, escalate only judgment calls to the expensive human)."}>
+Model action routing as an expected-cost decision with success probability $p$, failure cost $C$, human
+catch-rate $r$, and review cost $h$. Derive the condition to gate for approval, and use it to explain
+why low-risk actions auto-run, high-risk actions gate, and critical ($C\to\infty$) actions are denied.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s9-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "Why must guardrails be deterministic code rather than prompt instructions?",
+      options: [
+        "Code is easier to write",
+        "A prompt-based check is probabilistic and fails some fraction of the time; code runs unconditionally with repeatable results — a hard backstop",
+        "Prompts cannot mention secrets",
+        "Code uses less memory",
+      ],
+      answer: 1,
+      explanation: "Guardrails complement the model's judgment with a repeatable check that fires every time, independent of the model.",
+    },
+    {
+      prompt: "Under risk-based routing, a critical/irreversible action (e.g. delete a database) should be:",
+      options: [
+        "Auto-run for speed",
+        "Denied outright — never auto-run — because as failure cost C→∞ no finite human catch-rate makes the residual risk acceptable",
+        "Gated behind approval and then always approved",
+        "Logged but executed",
+      ],
+      answer: 1,
+      explanation: "Low → allow, high → gate for human approval, critical → deny: match oversight to irreversibility.",
+    },
+    {
+      prompt: "You should gate an action for human approval exactly when:",
+      options: [
+        "The action is read-only",
+        "The expected harm review prevents exceeds the cost of asking: (1−p)·r·C > h",
+        "The model is confident",
+        "Never — approval is always wasteful",
+      ],
+      answer: 1,
+      explanation: "This expected-cost inequality yields the three tiers as the failure cost C grows from tiny to unbounded.",
+    },
+  ]}
+/>

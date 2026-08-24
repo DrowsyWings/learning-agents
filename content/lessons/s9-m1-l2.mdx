@@ -1,0 +1,240 @@
+## Intuitive explanation
+
+When a normal program breaks, you read the stack trace. When an **agent** breaks, there is often no
+crash at all — it just returned a wrong answer after ten steps, and you have no idea which step went
+bad. Agents are **non-deterministic** (the same input can produce different trajectories) and
+**multi-step** (the failure is usually buried mid-run), so "add a print statement and re-run" doesn't
+work: the bug may not reproduce, and even when it does, the interesting state is spread across many LLM
+calls and tool calls.
+
+The fix is **tracing**: record the whole run as a tree of **spans** — one span per meaningful operation
+(an LLM call, a tool call, a retrieval), each with its name, type, inputs/outputs, status, timing, and
+any error. A trace turns an invisible, non-reproducible run into a concrete artifact you can inspect
+after the fact: *here is exactly what happened, step by step*. With that, debugging becomes systematic —
+walk the trace to the **first** thing that went wrong, fix it, and lock the fix in with a regression
+test so it never comes back.
+
+## Technical deep dive
+
+**Spans and traces.** A **span** is one unit of work with a name, a kind (`llm` / `tool` / `retrieval`
+/ `chain`), a start/end time, inputs, outputs, a status (`ok` / `error` / `skipped`), and parent/child
+links. A **trace** is the tree (or ordered list) of spans for one agent run. This is the
+OpenTelemetry model, and it's what observability platforms (LangSmith, Langfuse, Phoenix, OTEL
+backends) store and visualize.
+
+**What to capture per span** — enough to reconstruct the decision without re-running: the exact prompt
+and completion for LLM spans, the tool name + arguments + result for tool spans, token counts and
+latency for cost/perf analysis ([[s3-m3-l2]]), and the error object on failure. Capture the *data the
+agent saw*, because an agent's behavior is a function of its context ([[s5-m1-l1]]); a trace missing the
+actual prompt can't explain the output.
+
+**Systematic failure analysis.** Non-determinism makes "it happened once" common, so you work from the
+trace, not from re-running:
+
+1. **Find the first failure.** Walk spans in order to the earliest `error` (or the first span whose
+   output is already wrong). Later failures are usually *downstream consequences* — the cascade of
+   [[s7-m2-l2]]. Fixing the first one often fixes the rest.
+2. **Classify it.** Tool error (bad args, timeout — [[s6-m1-l2]])? Retrieval miss (right answer not in
+   context — [[s5-m3-l1]])? Reasoning error (context was fine, the LLM chose wrong)? The class tells you
+   where the fix goes.
+3. **Turn it into a regression test.** Capture the failing case as a fixed test so the fix is verified
+   and the bug can't silently return — this is how a flaky, non-reproducible failure becomes a
+   permanent, checkable guarantee, and it feeds the eval suite of [[s9-m1-l1]].
+
+<Callout variant="key" title="Debug the first failure, not the last symptom">
+In a multi-step run, the error you notice (a wrong final answer) is usually the <em>end</em> of a chain
+that started earlier. Walk the trace to the <em>first</em> span that went wrong and fix there. Chasing
+the final symptom without finding the root cause means you treat a downstream consequence and the real
+bug fires again on the next run.
+</Callout>
+
+## Mathematical foundations
+
+Tracing is cheap insurance against a brutal probability. If a run has $n$ independent steps each
+succeeding with probability $p$, end-to-end success is $p^{\,n}$ — at $p=0.95,\ n=10$ that's
+$0.95^{10}\approx 0.60$, so **40% of runs fail somewhere**, and without a trace you can't tell *where*.
+A trace makes locating the fault $O(n)$: scan the $n$ spans for the first `error`, which is the root
+cause under the cascade assumption that step $i$'s failure poisons everything after it. Contrast the
+alternative — debugging by re-running a non-deterministic agent to reproduce a failure that occurs with
+probability $q$ per run: the expected number of runs to see it once is $1/q$ (geometric distribution),
+so a failure that happens 10% of the time takes ~10 re-runs *on average* just to observe, and you still
+can't inspect the internal state. Recording the trace once converts an $O(1/q)$-and-unobservable problem
+into an $O(n)$-and-fully-observable one — which is the whole argument for instrumenting first and
+debugging second.
+
+## Hands-on implementation
+
+A minimal span-based tracer: record each step of an agent run as a span, print the trace, then do
+systematic analysis — find the first `error` span (the root cause) and derive a regression test from it.
+The run deterministically fails at the `calc` step so the analysis is reproducible.
+
+<CodeTutorial
+  title="A span tracer + root-cause analysis + regression test"
+  exerciseId="agent-tracer"
+  language="python"
+  setup={`# No dependencies — a tiny stand-in for the OpenTelemetry span/trace model.`}
+  starter={`class Tracer:
+    def __init__(self):
+        self.spans = []
+    def span(self, name, kind, status="ok", error=None):
+        self.spans.append({"name": name, "kind": kind, "status": status, "error": error})
+
+def run_agent(tr):
+    # A run that fails partway: plan ok, search ok, calc errors, answer skipped.
+    tr.span("plan", "llm", "ok")
+    tr.span("search", "tool", "ok")
+    tr.span("calc", "tool", "error", "ToolError: division by zero")
+    tr.span("answer", "llm", "skipped")
+    return "no answer"
+
+tr = Tracer()
+run_agent(tr)
+
+print("=== trace ===")
+for i, s in enumerate(tr.spans):
+    line = f"[{i}] {s['kind']:4} {s['name']:7} {s['status']}"
+    if s["error"]:
+        line += f"  <- {s['error']}"
+    print(line)
+
+def root_cause(spans):
+    # TODO: return the FIRST span whose status == "error" (None if none).
+    raise NotImplementedError
+
+rc = root_cause(tr.spans)
+print("root cause:", rc["name"], "->", rc["error"])
+
+def regression_test(spans):
+    # TODO: the fix is "calc must not error". Return True iff the calc span
+    #   exists and its status is not "error".
+    raise NotImplementedError
+
+print("regression test passes:", regression_test(tr.spans))`}
+  solution={`class Tracer:
+    def __init__(self):
+        self.spans = []
+    def span(self, name, kind, status="ok", error=None):
+        self.spans.append({"name": name, "kind": kind, "status": status, "error": error})
+
+def run_agent(tr):
+    tr.span("plan", "llm", "ok")
+    tr.span("search", "tool", "ok")
+    tr.span("calc", "tool", "error", "ToolError: division by zero")
+    tr.span("answer", "llm", "skipped")
+    return "no answer"
+
+tr = Tracer()
+run_agent(tr)
+
+print("=== trace ===")
+for i, s in enumerate(tr.spans):
+    line = f"[{i}] {s['kind']:4} {s['name']:7} {s['status']}"
+    if s["error"]:
+        line += f"  <- {s['error']}"
+    print(line)
+
+def root_cause(spans):
+    for s in spans:
+        if s["status"] == "error":
+            return s
+    return None
+
+rc = root_cause(tr.spans)
+print("root cause:", rc["name"], "->", rc["error"])
+
+def regression_test(spans):
+    calc = next((s for s in spans if s["name"] == "calc"), None)
+    return calc is not None and calc["status"] != "error"
+
+print("regression test passes:", regression_test(tr.spans))`}
+  expectedOutput={`=== trace ===
+[0] llm  plan    ok
+[1] tool search  ok
+[2] tool calc    error  <- ToolError: division by zero
+[3] llm  answer  skipped
+root cause: calc -> ToolError: division by zero
+regression test passes: False`}
+>
+The trace makes the run inspectable: you can see `answer` was skipped only *because* `calc` errored —
+the first failure, not the last symptom. `root_cause` returns that first error span, and the regression
+test (currently failing) encodes the fix as a permanent check. Real tracers add timing, token counts,
+nested parent/child spans, and the full prompts/results, but the debug-the-first-failure workflow is
+exactly this.
+</CodeTutorial>
+
+## Real-world applications
+
+Production agent teams instrument every run with a tracing platform (LangSmith, Langfuse, Arize
+Phoenix, or raw OpenTelemetry into a backend) so that when a user reports a bad answer, the engineer
+pulls up *that exact trace* and walks it to the first failure instead of trying to reproduce a
+non-deterministic bug. Traces also power the cost/latency dashboards of [[s3-m3-l2]] (tokens and timing
+per span), drive alerting on error-rate spikes, and supply real-world failing cases that get promoted
+into the regression/eval suite of [[s9-m1-l1]]. "Instrument first, debug second" is the operating
+posture that makes non-deterministic systems maintainable at all.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="OpenTelemetry — Traces" source="OpenTelemetry" url="https://opentelemetry.io/docs/concepts/signals/traces/">
+    The vendor-neutral standard for spans and traces that agent-observability tools build on — the
+    span/trace data model used in this lesson.
+  </Resource>
+  <Resource kind="docs" title="LangSmith — Observability & Tracing" source="LangChain" url="https://docs.smith.langchain.com/observability">
+    A widely used agent-tracing platform: how to capture, visualize, and debug agent runs span by span,
+    and promote failures into test datasets.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Agents are non-deterministic and multi-step.", "Why not just re-run with prints?"]} solution={"Agents are non-deterministic (the same input can yield different trajectories) and multi-step (the failure is usually buried mid-run and the final wrong answer is just the end symptom), so the normal 'add a print and re-run' loop fails twice over: the bug may not reproduce on re-run, and even when it does the interesting state is spread across many LLM/tool calls. Tracing fixes this by recording the whole run as a tree of spans — one per meaningful operation (LLM call, tool call, retrieval) with name, kind, inputs/outputs, status, timing, and any error — turning an invisible, non-reproducible run into a concrete artifact you inspect after the fact. The systematic debugging workflow on a trace: (1) find the FIRST failure (earliest error span or first wrong output), because later failures are usually downstream consequences (the cascade) and fixing the first often fixes the rest; (2) classify it (tool error / retrieval miss / reasoning error) to know where the fix goes; (3) turn the failing case into a regression test so the fix is verified and the bug can't silently return, feeding the eval suite. The posture is 'instrument first, debug second.'"}>
+Explain why standard "print-and-re-run" debugging fails for agents, what a trace captures instead, and
+the three-step systematic workflow for debugging from a trace.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["End-to-end success is p^n; reproducing a prob-q bug takes 1/q runs on average.", "Compare to O(n) trace scan."]} solution={"Two probability facts motivate tracing. (1) Failures are common: with n independent steps each succeeding with probability p, end-to-end success is p^n. For p=0.95, n=10 that's 0.95^10 ≈ 0.60, so about 40% of runs fail somewhere — and without a trace you cannot tell which step. (2) Reproducing by re-running is expensive and still blind: if a failure occurs with probability q per run, the number of runs until you first observe it is geometric with expectation 1/q, so a 10%-of-the-time bug takes ~10 re-runs on average just to SEE once, and even then you can't inspect the internal state. Tracing changes the complexity class: record the run once, then locating the fault is an O(n) scan of the n spans for the first 'error' span (the root cause under the cascade assumption that step i's failure poisons everything after it). So tracing converts an O(1/q)-and-unobservable debugging problem into an O(n)-and-fully-observable one — which is why you instrument first and debug second."}>
+Using $p^n$ for end-to-end success and $1/q$ for the expected re-runs to reproduce a probability-$q$
+failure, argue quantitatively why recording a trace beats debugging by re-running. Evaluate $p^n$ for
+$p=0.95,\,n=10$.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s9-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "A span in a trace is:",
+      options: [
+        "A fixed-size memory buffer",
+        "One unit of work (an LLM/tool/retrieval call) with name, kind, inputs/outputs, status, timing, and parent/child links",
+        "A type of embedding",
+        "A prompt template",
+      ],
+      answer: 1,
+      explanation: "A trace is the tree of spans for one run — the OpenTelemetry model agent-observability tools use.",
+    },
+    {
+      prompt: "When debugging a multi-step agent failure, you should:",
+      options: [
+        "Fix the final wrong answer directly",
+        "Walk the trace to the FIRST span that went wrong and fix the root cause there",
+        "Re-run until it works once",
+        "Delete the failing spans",
+      ],
+      answer: 1,
+      explanation: "Later failures are usually downstream consequences; fixing the first often fixes the cascade.",
+    },
+    {
+      prompt: "Why is re-running a poor way to debug a non-deterministic agent?",
+      options: [
+        "Re-running is forbidden",
+        "A probability-q failure takes ~1/q runs on average just to observe, and you still can't inspect internal state — whereas a recorded trace locates the fault in an O(n) scan",
+        "Re-running changes the model weights",
+        "Traces are more expensive than re-running",
+      ],
+      answer: 1,
+      explanation: "Record once, inspect fully: tracing turns an O(1/q)-and-blind problem into an O(n)-and-observable one.",
+    },
+  ]}
+/>
