@@ -1,0 +1,237 @@
+## Intuitive explanation
+
+An agent run can take minutes ([[s10-m1-l1]]). If a user's HTTP request blocks until the run finishes,
+you've built a system that times out, falls over under load, and holds a connection open doing nothing.
+The production pattern is the opposite: **accept the work, return immediately, do it in the background.**
+
+- A request **enqueues** a job and instantly returns a `job_id` ("accepted, here's your ticket").
+- A separate pool of **workers** pulls jobs off the queue and runs the (slow) agent loop.
+- The client checks status later (polling `GET /runs/{id}`) or gets notified when it's done.
+
+This decoupling — the request path vs. the work path — is what makes an agent service responsive and
+scalable. On top of it sits **event-driven** execution (a finished job emits an event that triggers the
+next step or notifies the user) and **caching** (don't redo expensive work you've already done). Queues
+make the system *scalable and resilient*; caching makes it *cheap and fast*.
+
+## Technical deep dive
+
+**Why a queue.** A queue decouples arrival rate from processing rate. Requests can spike; the queue
+absorbs the burst and workers drain it at their own pace, so you degrade gracefully (longer waits)
+instead of catastrophically (dropped requests, OOM). It also gives you durability (a job survives a
+worker crash and is retried — the checkpointing of [[s10-m1-l1]] at the job level), back-pressure, and
+horizontal scaling (add workers to drain faster). Real systems use Redis/RQ, Celery, SQS, or a durable-
+execution engine; the shape is always submit → queue → worker → status.
+
+**Event-driven flows.** Rather than one monolithic blocking call, model the agent as reacting to
+**events**: "job submitted" → plan; "retrieval done" → generate; "approval granted" ([[s9-m2-l2]]) →
+resume; "run finished" → notify. Each handler is small, independently retryable, and triggered by a
+state change. This fits long-lived agents with human-in-the-loop pauses, scheduled work, and fan-out/
+fan-in across sub-tasks ([[s7-m1-l1]]).
+
+**Caching, where it helps.** LLM and tool calls are the expensive, slow part, and much work is
+repeated — the same document summarized twice, the same retrieval query, an identical prompt prefix.
+A cache keyed on the input returns the stored result instead of recomputing, cutting both cost and
+latency. Caveats: only cache **deterministic or acceptably-stale** results (a cached web-search result
+can go out of date), key on the *exact* input that determines the output, and set TTLs for things that
+change. (Prompt/prefix caching at the provider level, [[s2-m3-l2]], is the same idea applied to tokens.)
+
+<Callout variant="key" title="Return fast, work in the background, don't repeat work">
+Never block a request on a long agent run: enqueue it, return a job id, and let workers process
+asynchronously — the queue absorbs bursts and lets you scale by adding workers. Then cache expensive,
+repeatable results so you pay for each unique piece of work once. Queues buy you scalability and
+resilience; caching buys you cost and latency.
+</Callout>
+
+## Mathematical foundations
+
+Queuing theory sets the rules. Model the service as $M/M/c$: jobs arrive at rate $\lambda$, each worker
+serves at rate $\mu$, with $c$ workers. The system is stable only if the **utilization**
+$\rho=\frac{\lambda}{c\,\mu}<1$; as $\rho\to 1$, expected wait time blows up (roughly
+$\propto \frac{1}{1-\rho}$), which is the formal statement of "near capacity, latency explodes." Two
+levers follow directly: raise $c$ (add workers — horizontal scaling) or raise $\mu$ (make each job
+faster/cheaper — *caching*). A cache with hit rate $h$ turns the effective per-job cost into
+$(1-h)\,c_{\text{full}} + h\,c_{\text{cache}}$ with $c_{\text{cache}}\approx 0$, i.e. it scales cost and
+service time by roughly $(1-h)$ — a 60% hit rate cuts expected cost and work ~60%, which also *lowers*
+$\rho$ and pulls you away from the latency cliff. So the two production levers are the same two terms in
+$\rho$: more workers ($c\uparrow$) and less work per job ($\mu\uparrow$ via caching).
+
+## Hands-on implementation
+
+A background job queue: `submit` enqueues and returns a job id immediately (status `queued`); a worker
+later drains the queue, moving each job `running → done`. A cache ensures duplicate work (the same
+report) is computed only once. Note job 3 duplicates job 1 and hits the cache.
+
+<CodeTutorial
+  title="A background job queue with a result cache"
+  exerciseId="job-queue"
+  language="python"
+  setup={`# No dependencies. deque is the in-memory stand-in for Redis/Celery/SQS.`}
+  starter={`from collections import deque
+
+class JobQueue:
+    def __init__(self):
+        self.q = deque()
+        self.jobs = {}
+        self.next_id = 1
+    def submit(self, task):
+        jid = self.next_id; self.next_id += 1
+        self.jobs[jid] = {"status": "queued", "result": None}
+        self.q.append((jid, task))
+        return jid                      # returned to the caller instantly
+    def run_worker(self, handler):
+        # TODO: while the queue is non-empty, pop a (jid, task),
+        #   set status "running", store handler(task) as result, set status "done".
+        raise NotImplementedError
+
+CACHE = {}
+calls = {"n": 0}
+
+def expensive(task):
+    if task in CACHE:
+        return CACHE[task] + " (cached)"
+    calls["n"] += 1
+    result = "summary of " + task
+    CACHE[task] = result
+    return result
+
+q = JobQueue()
+a = q.submit("report-A")
+b = q.submit("report-B")
+c = q.submit("report-A")               # duplicate -> should hit cache
+print("submitted ids:", [a, b, c])
+print("status right after submit:", q.jobs[a]["status"])
+
+q.run_worker(expensive)
+for jid in (a, b, c):
+    print("job " + str(jid) + ": " + q.jobs[jid]["status"] + " -> " + q.jobs[jid]["result"])
+print("actual expensive computations:", calls["n"])`}
+  solution={`from collections import deque
+
+class JobQueue:
+    def __init__(self):
+        self.q = deque()
+        self.jobs = {}
+        self.next_id = 1
+    def submit(self, task):
+        jid = self.next_id; self.next_id += 1
+        self.jobs[jid] = {"status": "queued", "result": None}
+        self.q.append((jid, task))
+        return jid
+    def run_worker(self, handler):
+        while self.q:
+            jid, task = self.q.popleft()
+            self.jobs[jid]["status"] = "running"
+            self.jobs[jid]["result"] = handler(task)
+            self.jobs[jid]["status"] = "done"
+
+CACHE = {}
+calls = {"n": 0}
+
+def expensive(task):
+    if task in CACHE:
+        return CACHE[task] + " (cached)"
+    calls["n"] += 1
+    result = "summary of " + task
+    CACHE[task] = result
+    return result
+
+q = JobQueue()
+a = q.submit("report-A")
+b = q.submit("report-B")
+c = q.submit("report-A")
+
+print("submitted ids:", [a, b, c])
+print("status right after submit:", q.jobs[a]["status"])
+
+q.run_worker(expensive)
+for jid in (a, b, c):
+    print("job " + str(jid) + ": " + q.jobs[jid]["status"] + " -> " + q.jobs[jid]["result"])
+print("actual expensive computations:", calls["n"])`}
+  expectedOutput={`submitted ids: [1, 2, 3]
+status right after submit: queued
+job 1: done -> summary of report-A
+job 2: done -> summary of report-B
+job 3: done -> summary of report-A (cached)
+actual expensive computations: 2`}
+>
+`submit` returns instantly with the job `queued` — the request never blocks on the work. The worker
+drains the queue, and because job 3 repeats job 1's input, the cache serves it without recomputation:
+three jobs, only two expensive computations. Real systems swap the deque for Redis/Celery/SQS and run
+many workers in parallel, but the submit → queue → worker → cache shape is exactly this.
+</CodeTutorial>
+
+## Real-world applications
+
+Any agent that does real work runs this architecture: a web request enqueues the run and returns a job
+id, a worker pool (Celery/RQ/SQS consumers, or a durable-execution engine) processes runs asynchronously,
+and the client polls or receives a webhook/websocket event when done. Event-driven handlers wire the
+pieces together — a completed retrieval triggers generation, a granted approval resumes a paused run
+([[s9-m2-l2]]), a nightly schedule kicks off batch runs. Caching sits throughout: response caches for
+repeated queries, embedding caches, and provider-level prompt caching ([[s2-m3-l2]]) for shared prefixes.
+Together they're what let an agent service stay responsive under load and keep the bill finite.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Celery — Distributed Task Queue" source="Celery" url="https://docs.celeryq.dev/en/stable/getting-started/introduction.html">
+    The canonical Python background-job system: submit tasks, workers process them asynchronously, with
+    retries and scheduling — the production form of the queue in this lesson.
+  </Resource>
+  <Resource kind="docs" title="FastAPI — Background Tasks" source="FastAPI" url="https://fastapi.tiangolo.com/tutorial/background-tasks/">
+    Returning a response immediately while work continues off the request path — the simplest version of
+    "accept, return fast, process in the background."
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Request path vs work path.", "What does the queue buy; what does caching buy?"]} solution={"A long agent run must never block the HTTP request. The pattern decouples the request path from the work path: a request ENQUEUES a job and instantly returns a job_id ('accepted, here's your ticket'); a separate pool of WORKERS pulls jobs off the queue and runs the slow agent loop; the client later polls GET /runs/{id} or is notified by an event/webhook when done. The queue buys SCALABILITY and RESILIENCE: it decouples arrival rate from processing rate so request spikes are absorbed and the system degrades gracefully (longer waits) instead of catastrophically (dropped requests, OOM); it adds durability (a job survives a worker crash and is retried), back-pressure, and horizontal scaling (add workers to drain faster). Event-driven handlers sit on top (job submitted → plan; retrieval done → generate; approval granted → resume; finished → notify), each small and independently retryable. Caching buys COST and LATENCY: LLM/tool calls are the expensive, slow part and much work repeats, so a cache keyed on the exact input returns a stored result instead of recomputing — but only cache deterministic or acceptably-stale results, key on the exact determining input, and set TTLs for things that change. Summary: queues → scalable/resilient; caching → cheap/fast."}>
+Describe the submit-queue-worker pattern and why a request must not block on a long run, then state what
+a queue buys you versus what caching buys you (and the caveats on caching).
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["ρ = λ/(cμ) must be < 1; wait ∝ 1/(1−ρ).", "Cache hit rate h scales work by (1−h); two levers."]} solution={"Model the service as M/M/c: jobs arrive at rate λ, each of c workers serves at rate μ. Stability requires utilization ρ = λ/(cμ) < 1; as ρ → 1 the expected wait grows roughly ∝ 1/(1−ρ), which is the formal 'near capacity, latency explodes' — e.g. ρ=0.9 gives ~10× the baseline wait, ρ=0.99 ~100×. Two levers reduce ρ and pull you off the cliff, and they are exactly the two terms in ρ: (1) raise c — add workers (horizontal scaling), which the queue enables because it decouples arrival from processing; (2) raise effective μ — make each job faster/cheaper via caching. A cache with hit rate h makes the effective per-job cost (1−h)·c_full + h·c_cache with c_cache ≈ 0, i.e. it scales expected cost and service time by roughly (1−h): a 60% hit rate cuts expected work/cost ~60%, which raises effective μ and therefore lowers ρ. So the production levers for both scalability and cost are the same two quantities: more workers (c↑) and less work per job (μ↑ via caching), and the queue is what lets you pull the first lever without dropping requests during bursts."}>
+Using the $M/M/c$ utilization $\rho=\lambda/(c\mu)$ and that wait time scales as $1/(1-\rho)$, explain
+why latency explodes near capacity and how adding workers and caching (hit rate $h$) each reduce $\rho$.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s10-m1-l2-quiz"
+  questions={[
+    {
+      prompt: "Why enqueue an agent run and return a job id instead of running it inside the request?",
+      options: [
+        "To make the code shorter",
+        "A long run would block the request and fall over under load; a queue decouples arrival from processing, absorbs bursts, survives worker crashes, and scales by adding workers",
+        "Because queues are required by HTTP",
+        "To avoid using a database",
+      ],
+      answer: 1,
+      explanation: "Return fast, process in the background: the queue buys scalability and resilience.",
+    },
+    {
+      prompt: "In the M/M/c model, expected wait time explodes as utilization ρ = λ/(cμ) approaches:",
+      options: [
+        "0",
+        "1 (capacity) — wait scales roughly as 1/(1−ρ)",
+        "0.5",
+        "infinity only",
+      ],
+      answer: 1,
+      explanation: "Near capacity, small load increases cause large latency increases; add workers (c↑) or reduce work per job (μ↑).",
+    },
+    {
+      prompt: "A result cache with hit rate h is valuable in production because it:",
+      options: [
+        "Makes the model more accurate",
+        "Scales expected cost and service time by roughly (1−h) for repeatable work, lowering ρ — but only for deterministic/acceptably-stale results keyed on the exact input",
+        "Eliminates the need for workers",
+        "Removes the need for TTLs",
+      ],
+      answer: 1,
+      explanation: "Caching buys cost and latency; cache only deterministic or acceptably-stale results and set TTLs for changing data.",
+    },
+  ]}
+/>

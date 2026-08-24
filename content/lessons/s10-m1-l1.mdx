@@ -1,0 +1,224 @@
+## Intuitive explanation
+
+Everything so far assumed the agent runs once, in one process, start to finish. Production breaks that
+assumption immediately: an agent run can take minutes, the process can be redeployed or crash mid-run, a
+user can close the tab and come back, and you may have thousands of runs in flight. If a 30-step run
+dies at step 28 and you have to restart from step 1, you've wasted the work *and* the money of 27 LLM
+calls — and some of those steps may have side effects you can't safely repeat.
+
+The fix is to stop treating an agent run as an ephemeral function call and start treating it as a
+**durable, resumable object**. Two ideas carry the weight:
+
+- **Persistent state** — the run's state (what it's done, what it found, where it is) lives in a store
+  (a database), not just in memory, so it survives the process.
+- **Checkpointing** — after each meaningful step, you *save* the state. If the run is interrupted, a new
+  process **loads the last checkpoint and continues** from there instead of starting over.
+
+This is the same idea as the LangGraph checkpointer ([[s8-m1-l1]]) and the agent state object
+([[s3-m1-l2]]), now made durable. A good agent backend is mostly an exercise in making the loop
+survivable.
+
+## Technical deep dive
+
+**Backend shape.** A typical agent backend (FastAPI is the common Python choice — the lean-stack
+counterpart to this app's Next.js API routes) exposes: a `POST /runs` that *starts* a run and returns a
+`run_id`, a `GET /runs/{id}` that reports status/result, and internally a step loop that advances the
+run. The state object — conversation, scratchpad/memory ([[s5-m1-l1]]), the plan and which steps are
+done ([[s4-m3-l1]]), a step counter and budget ([[s3-m3-l2]]) — is the single source of truth, and it is
+written to durable storage, not held only in a local variable.
+
+**Checkpointing granularity.** You save after each step (or each tool call). Finer checkpoints mean less
+re-work on a crash but more write overhead; coarser means the opposite. The step boundary is usually the
+right unit because it's where state meaningfully changes and where an interruption is most likely (an
+LLM or tool call is the slow, failure-prone part).
+
+**Resuming correctly.** On resume you load the checkpoint and continue from the first *unfinished* step —
+which means a step's completion must be recorded atomically with its effects, or you risk re-running it.
+This collides with **idempotency**: replaying a step that already sent an email or charged a card is a
+real bug, so side-effecting steps need idempotency keys or an "already done" check. The clean design is
+to make each step either pure (safe to replay) or idempotent (safe to replay *once* recorded), so resume
+is always correct.
+
+<Callout variant="key" title="A run is a durable object, not a function call">
+In production an agent run outlives the process that started it. Keep its state in a store and checkpoint
+after every step, so any process can load the latest checkpoint and continue. This turns a crash from
+"lose all the work" into "lose at most one step" — and makes long-running, resumable, redeploy-safe
+agents possible at all.
+</Callout>
+
+## Mathematical foundations
+
+Checkpointing is about **expected wasted work** under interruption. Suppose a run has $n$ steps, each
+with probability $f$ of being interrupted (crash, redeploy, timeout). **Without** checkpointing, a single
+interruption forces a restart from step 0, so the work done before it is lost; the expected number of
+steps you must *re-execute* grows with run length — a long run is likely to be interrupted at least once
+($1-(1-f)^n\to1$ as $n$ grows) and then repeats everything completed so far. **With** per-step
+checkpointing, an interruption costs at most the one in-flight step, so expected re-work is bounded by a
+constant ($\le 1$ step) regardless of $n$. Concretely, if an interruption strikes uniformly at step
+$k\in\{1,\dots,n\}$, expected lost steps are $\frac{n+1}{2}\approx n/2$ without checkpoints versus $\le 1$
+with them — an $O(n)$ versus $O(1)$ gap that is exactly why long runs *must* checkpoint. The cost you
+pay is $n$ extra state writes per run; since a state write is far cheaper than an LLM call, the trade is
+overwhelmingly worth it whenever $n$ is more than a few steps.
+
+## Hands-on implementation
+
+A checkpointing run loop: state is saved to a store after every step. The first attempt "crashes" after
+`search`; a second call loads the checkpoint and resumes from `analyze`, never repeating the completed
+steps. The store is an in-memory dict standing in for a database/file.
+
+<CodeTutorial
+  title="A resumable agent run with per-step checkpointing"
+  exerciseId="checkpointing"
+  language="python"
+  setup={`# No dependencies. STORE stands in for a durable DB/file the state is persisted to.`}
+  starter={`STORE = {}
+
+def save_checkpoint(run_id, state):
+    STORE[run_id] = dict(state)        # a copy = a durable snapshot
+
+def load_checkpoint(run_id):
+    return dict(STORE[run_id]) if run_id in STORE else None
+
+STEPS = ["plan", "search", "analyze", "write"]
+
+def run(run_id, crash_after=None):
+    state = load_checkpoint(run_id) or {"done": [], "result": ""}
+    start = len(state["done"])          # resume from the first unfinished step
+    for i in range(start, len(STEPS)):
+        step = STEPS[i]
+        state["result"] += ("" if not state["result"] else " -> ") + step
+        state["done"].append(step)
+        # TODO: checkpoint the state AFTER completing this step.
+        if crash_after is not None and i == crash_after:
+            print("  [crash after '" + step + "'] completed so far: " + str(state["done"]))
+            return None                 # simulate the process dying
+    return state
+
+print("attempt 1:")
+run("job-42", crash_after=1)
+
+print("attempt 2 (resume):")
+final = run("job-42")
+print("  resumed from:", "analyze")
+print("  final done:", final["done"])
+print("  final result:", final["result"])`}
+  solution={`STORE = {}
+
+def save_checkpoint(run_id, state):
+    STORE[run_id] = dict(state)
+
+def load_checkpoint(run_id):
+    return dict(STORE[run_id]) if run_id in STORE else None
+
+STEPS = ["plan", "search", "analyze", "write"]
+
+def run(run_id, crash_after=None):
+    state = load_checkpoint(run_id) or {"done": [], "result": ""}
+    start = len(state["done"])
+    for i in range(start, len(STEPS)):
+        step = STEPS[i]
+        state["result"] += ("" if not state["result"] else " -> ") + step
+        state["done"].append(step)
+        save_checkpoint(run_id, state)
+        if crash_after is not None and i == crash_after:
+            print("  [crash after '" + step + "'] completed so far: " + str(state["done"]))
+            return None
+    return state
+
+print("attempt 1:")
+run("job-42", crash_after=1)
+
+print("attempt 2 (resume):")
+final = run("job-42")
+print("  resumed from:", "analyze")
+print("  final done:", final["done"])
+print("  final result:", final["result"])`}
+  expectedOutput={`attempt 1:
+  [crash after 'search'] completed so far: ['plan', 'search']
+attempt 2 (resume):
+  resumed from: analyze
+  final done: ['plan', 'search', 'analyze', 'write']
+  final result: plan -> search -> analyze -> write`}
+>
+The crash after `search` loses nothing: the checkpoint recorded `['plan', 'search']`, so the resume loads
+it and continues at `analyze`. Because `start = len(state["done"])`, resume is automatic — the loop just
+skips completed steps. Real backends persist to a database and must make side-effecting steps idempotent,
+but the resume-from-checkpoint mechanic is exactly this.
+</CodeTutorial>
+
+## Real-world applications
+
+Every durable agent product works this way under the hood. LangGraph's checkpointer, Temporal/durable-
+execution workflows, and bespoke FastAPI agent services all persist run state and resume from the last
+checkpoint after a crash or redeploy — it's what lets a run survive a deploy, lets a user leave and
+return to an in-progress task, and lets you retry a failed run without burning the tokens already spent.
+It also underpins human-in-the-loop pauses ([[s9-m2-l2]]): the run checkpoints, waits (possibly hours)
+for an approval, then a fresh process resumes from exactly where it stopped. The discipline that makes it
+all safe is idempotent, atomically-recorded steps so resume never double-executes a side effect.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="FastAPI" source="FastAPI" url="https://fastapi.tiangolo.com/">
+    The common Python backend for agent services — async endpoints to start runs, report status, and
+    drive the step loop that persists state.
+  </Resource>
+  <Resource kind="docs" title="LangGraph — Persistence & Checkpointers" source="LangChain" url="https://langchain-ai.github.io/langgraph/concepts/persistence/">
+    How a production agent framework persists state and resumes from checkpoints — the durable version
+    of the loop you built from scratch.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Run = durable object, not a function call.", "What does resume require about side effects?"]} solution={"In production an agent run outlives the process that started it: runs take minutes, processes get redeployed or crash, users leave and return, and many runs are in flight. So you treat a run as a durable, resumable object rather than an ephemeral function call. Two mechanisms: (1) Persistent state — the run's state (conversation, scratchpad/memory, plan + which steps are done, step counter/budget) lives in a durable store (a database), not just in memory, so it survives the process; it is the single source of truth. (2) Checkpointing — after each meaningful step (usually the step/tool-call boundary, since that's where state changes and where interruption is likely), you save the state; on interruption a new process loads the last checkpoint and continues from the first unfinished step instead of restarting. This turns a crash from 'lose all the work' (and all the tokens spent) into 'lose at most one step.' The correctness requirement is idempotency: because resume continues from the first unfinished step, a step's completion must be recorded atomically with its effects, and side-effecting steps (send email, charge card) need idempotency keys or an already-done check so replaying them can't double-execute. The clean design makes every step either pure (safe to replay) or idempotent, so resume is always correct."}>
+Explain why a production agent run is modeled as a durable, resumable object, what persistent state and
+checkpointing are, and the idempotency requirement that makes resume correct.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Uniform interruption at step k → expected lost steps.", "Compare no-checkpoint vs per-step checkpoint."]} solution={"Model a run of n steps with an interruption striking at a step k drawn uniformly from {1,...,n}. WITHOUT checkpointing, an interruption forces a restart from step 0, so all steps completed before the interruption are lost; the expected number of steps that must be re-executed is E[k] = (n+1)/2 ≈ n/2 — it grows linearly with run length, O(n). Moreover a long run is almost sure to be interrupted at least once: with per-step interruption probability f, P(at least one interruption) = 1−(1−f)^n → 1 as n grows, so the re-work is not a rare cost. WITH per-step checkpointing, an interruption costs at most the single in-flight step (the ≤ n completed steps are all saved), so expected re-work is bounded by a constant, ≤ 1 step = O(1), independent of n. The gap is therefore O(n) vs O(1). The price of checkpointing is n extra state writes per run, but a state write is far cheaper than an LLM/tool call, so the trade is overwhelmingly worth it for any run longer than a few steps — which is exactly why long-running agents must checkpoint."}>
+Model an interruption striking uniformly at step $k$ of an $n$-step run. Compute expected re-executed
+steps with and without per-step checkpointing, and state the complexity gap and the cost of
+checkpointing.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s10-m1-l1-quiz"
+  questions={[
+    {
+      prompt: "Checkpointing an agent run means:",
+      options: [
+        "Printing logs to the console",
+        "Saving the run's state to a durable store after each step, so an interrupted run resumes from the last checkpoint instead of restarting",
+        "Caching the model weights",
+        "Running the agent twice for safety",
+      ],
+      answer: 1,
+      explanation: "A crash then costs at most one in-flight step rather than the whole run — the durable version of the agent state object.",
+    },
+    {
+      prompt: "Why must side-effecting steps be idempotent for resume to be correct?",
+      options: [
+        "To make them faster",
+        "Because resume continues from the first unfinished step, so a replayed step that sent an email or charged a card would double-execute unless it is idempotent or its completion is recorded atomically",
+        "Because the model requires it",
+        "Idempotency reduces token cost",
+      ],
+      answer: 1,
+      explanation: "Make each step pure (safe to replay) or idempotent (safe once recorded) so resume never double-executes a side effect.",
+    },
+    {
+      prompt: "The complexity argument for per-step checkpointing on an n-step run is:",
+      options: [
+        "It makes runs O(1) in steps",
+        "Expected re-work on interruption is ~n/2 (O(n)) without checkpoints vs ≤1 step (O(1)) with them, at the cost of n cheap state writes",
+        "It eliminates all failures",
+        "Checkpointing is only worth it for one-step runs",
+      ],
+      answer: 1,
+      explanation: "A state write is far cheaper than an LLM call, so bounding re-work to one step is overwhelmingly worth it for long runs.",
+    },
+  ]}
+/>

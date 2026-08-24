@@ -1,0 +1,238 @@
+## Intuitive explanation
+
+A working agent on your laptop and a deployed agent service are different artifacts. Deployment asks
+three questions: *how do I ship it so it runs the same everywhere?* (Docker), *how do I handle many
+users and the provider's rate limits?* (scaling), and *how do I keep working when things fail?* (fault
+tolerance). Agents make all three sharper than a normal web service, because they depend on a flaky,
+rate-limited external resource — the LLM API — and because a single run can be long and expensive.
+
+- **Containerize** so "works on my machine" becomes "works identically in prod": pin the runtime,
+  dependencies, and config into an image.
+- **Scale** by running many stateless workers behind a queue ([[s10-m1-l2]]) — but now the bottleneck
+  isn't your CPU, it's the provider's **rate limit** (requests/tokens per minute). You must stay under
+  it or you get `429`s.
+- **Tolerate faults** because the API *will* return transient errors, time out, and rate-limit you. The
+  agent must retry intelligently (exponential backoff) and recover (resume from checkpoint,
+  [[s10-m1-l1]]) rather than crash.
+
+The mindset shift: assume the dependency is unreliable and the limit is real, and engineer so neither
+takes you down.
+
+## Technical deep dive
+
+**Docker in one breath.** An image bundles your code, a pinned Python/Node runtime, pinned
+dependencies, and config so every environment runs the same bytes. For an agent service you keep the
+image **stateless** (state lives in the DB/queue, [[s10-m1-l1]]/[[s10-m1-l2]]), inject secrets via
+environment variables (never bake API keys into the image — [[s9-m2-l1]]), and run $N$ identical
+containers behind a load balancer. Statelessness is what makes horizontal scaling trivial: any container
+can handle any request because none of them *own* any state.
+
+**Rate limits are the real scaling ceiling.** Providers cap requests-per-minute and tokens-per-minute.
+Past the cap you get HTTP `429`. Two controls:
+
+- **Client-side limiting** — a **token bucket** (or leaky bucket) throttles your own outbound calls to
+  stay under the cap: the bucket holds up to `capacity` tokens, each call spends one, and you refill at
+  the allowed rate. Smooths bursts so you rarely hit `429` in the first place.
+- **Retry with exponential backoff** — when you *do* get a `429` or a transient `5xx`/timeout, wait and
+  retry with a geometrically growing delay (`base, 2·base, 4·base, …`), ideally with **jitter** to avoid
+  a thundering herd of synchronized retries. Give up after a bounded number of attempts.
+
+**Fault tolerance = retries + recovery + bulkheads.** Retries handle *transient* faults; for *durable*
+progress you combine them with checkpoint-resume ([[s10-m1-l1]]) so a crash mid-run doesn't lose work,
+circuit breakers ([[s6-m1-l2]]) so a hard-down dependency fails fast instead of hanging every worker,
+and timeouts on every external call. Retry only **idempotent** operations — blindly retrying a
+non-idempotent side effect double-executes it ([[s10-m1-l1]]).
+
+<Callout variant="warning" title="Retry transient faults only, with backoff and a cap">
+Exponential backoff with jitter is the right response to 429s and transient 5xx/timeout errors — but
+only retry idempotent operations, and always bound the attempts. Retrying a non-idempotent side effect
+double-executes it, retrying a deterministic 400 just wastes calls, and unbounded retries turn a brief
+outage into a self-inflicted overload. Pair retries with client-side rate limiting so you avoid most
+429s in the first place.
+</Callout>
+
+## Mathematical foundations
+
+**Why exponential, not linear, backoff.** With a fixed delay $d$, $k$ retries wait $k\,d$ — linear, so
+surviving a long outage needs many closely-spaced attempts that keep hammering a struggling service.
+Exponential backoff waits $base\cdot 2^{i}$ on attempt $i$, so total wait after $k$ retries is
+$base\,(2^{k}-1)$ — it covers an *exponentially* growing outage window with only $k$ attempts, backing
+off fast enough to let the dependency recover while keeping attempt count (and thus added load) small.
+The success math is the retry reliability of [[s6-m1-l2]]: if each independent attempt succeeds with
+probability $p$, then with up to $r$ retries success is $1-(1-p)^{r+1}$ — e.g. a transient failure with
+per-attempt success $p=0.5$ reaches $1-0.5^3=0.875$ with just 2 retries. **Jitter** matters because
+synchronized clients retrying at exactly $base\cdot2^i$ create load *spikes*; randomizing each delay in
+$[0, base\cdot2^i]$ spreads them out, flattening the aggregate retry rate. For rate limiting, a token
+bucket of capacity $C$ refilling at rate $\rho$ tokens/sec permits an instantaneous burst of up to $C$
+calls but a long-run average of only $\rho$ — matching your sustained throughput to $\rho=$ the provider
+cap while still absorbing short bursts.
+
+## Hands-on implementation
+
+Two fault-tolerance primitives: a **token-bucket** rate limiter that throttles a burst of requests, and
+**exponential-backoff retry** against an upstream that returns `429` twice before succeeding. Everything
+is deterministic — a scripted upstream and recorded (not slept) delays — so the behavior is reproducible.
+
+<CodeTutorial
+  title="Token-bucket rate limiting + exponential-backoff retry"
+  exerciseId="rate-limit-retry"
+  language="python"
+  setup={`# No dependencies, no real sleeping/network. The upstream is scripted for reproducibility.`}
+  starter={`class TokenBucket:
+    def __init__(self, capacity, refill_per_tick):
+        self.capacity = capacity
+        self.tokens = capacity
+        self.refill = refill_per_tick
+    def allow(self):
+        # TODO: if at least 1 token, spend one and return True; else return False.
+        raise NotImplementedError
+
+class Upstream:
+    """Attempts 1 and 2 return 429 (rate limited); attempt 3 returns 200."""
+    def __init__(self): self.attempt = 0
+    def call(self):
+        self.attempt += 1
+        return 429 if self.attempt <= 2 else 200
+
+def call_with_retry(upstream, max_retries=4, base=1):
+    delay = base
+    delays = []
+    for i in range(max_retries + 1):
+        status = upstream.call()
+        if status == 200:
+            return 200, i + 1, delays
+        delays.append(delay)        # record the backoff we WOULD wait
+        delay *= 2                  # exponential backoff
+    return status, max_retries + 1, delays
+
+bucket = TokenBucket(capacity=2, refill_per_tick=0)
+decisions = ["allowed" if bucket.allow() else "throttled" for _ in range(5)]
+print("rate-limit decisions:", decisions)
+
+status, attempts, delays = call_with_retry(Upstream())
+print("final status:", status)
+print("attempts:", attempts)
+print("backoff delays:", delays)`}
+  solution={`class TokenBucket:
+    def __init__(self, capacity, refill_per_tick):
+        self.capacity = capacity
+        self.tokens = capacity
+        self.refill = refill_per_tick
+    def allow(self):
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True
+        return False
+
+class Upstream:
+    def __init__(self): self.attempt = 0
+    def call(self):
+        self.attempt += 1
+        return 429 if self.attempt <= 2 else 200
+
+def call_with_retry(upstream, max_retries=4, base=1):
+    delay = base
+    delays = []
+    for i in range(max_retries + 1):
+        status = upstream.call()
+        if status == 200:
+            return 200, i + 1, delays
+        delays.append(delay)
+        delay *= 2
+    return status, max_retries + 1, delays
+
+bucket = TokenBucket(capacity=2, refill_per_tick=0)
+decisions = ["allowed" if bucket.allow() else "throttled" for _ in range(5)]
+print("rate-limit decisions:", decisions)
+
+status, attempts, delays = call_with_retry(Upstream())
+print("final status:", status)
+print("attempts:", attempts)
+print("backoff delays:", delays)`}
+  expectedOutput={`rate-limit decisions: ['allowed', 'allowed', 'throttled', 'throttled', 'throttled']
+final status: 200
+attempts: 3
+backoff delays: [1, 2]`}
+>
+The bucket allows the first 2 calls (its capacity) and throttles the rest of the burst — client-side
+limiting that keeps you under the provider cap. The retry loop rides out two `429`s, waiting `1` then `2`
+(exponential), and succeeds on attempt 3. Real clients add jitter to the delays and actually sleep; the
+backoff schedule and the stop-after-N-attempts cap are exactly this.
+</CodeTutorial>
+
+## Real-world applications
+
+This is the standard deployment stack for an agent service: a stateless Docker image running behind a
+load balancer with $N$ replicas, a queue feeding worker containers ([[s10-m1-l2]]), a client-side rate
+limiter sized to the provider's RPM/TPM cap, and exponential-backoff-with-jitter retries wrapping every
+API call (the Anthropic/OpenAI SDKs do this for you by default, but you tune the caps). Fault tolerance
+layers checkpoint-resume ([[s10-m1-l1]]), circuit breakers ([[s6-m1-l2]]), and per-call timeouts so a
+provider blip degrades latency instead of taking the service down. Every production LLM app lives or
+dies by how well it handles 429s and transient errors — it's the single most common source of
+production incidents in agent systems.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Timeouts, Retries, and Backoff with Jitter" source="Amazon (Builders' Library)" url="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/">
+    The reference treatment of why exponential backoff needs jitter and bounded retries to avoid
+    retry storms — the fault-tolerance math of this lesson.
+  </Resource>
+  <Resource kind="docs" title="Docker — Get Started" source="Docker" url="https://docs.docker.com/get-started/">
+    Containerizing a service so it runs identically everywhere — the packaging half of deployment, with
+    stateless images and env-injected config.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Containerize, scale under rate limits, tolerate faults.", "What are the two rate-limit controls?"]} solution={"Deployment answers three questions, each sharper for agents because they depend on a flaky, rate-limited LLM API. (1) Containerize (Docker): bundle code + pinned runtime + pinned deps + config into an image so it runs identically everywhere; keep the image STATELESS (state lives in the DB/queue), inject secrets via env vars (never bake API keys in), and run N identical containers behind a load balancer — statelessness makes horizontal scaling trivial since any container can serve any request. (2) Scale under rate limits: the ceiling isn't your CPU but the provider's requests/tokens-per-minute cap; past it you get HTTP 429. Two controls: client-side rate limiting with a token/leaky bucket to throttle your own outbound calls and smooth bursts so you rarely hit 429; and retry-with-exponential-backoff (base, 2·base, 4·base, … with jitter, bounded attempts) when you do get a 429 or transient 5xx/timeout. (3) Tolerate faults: combine retries (for transient faults) with checkpoint-resume (durable progress across crashes), circuit breakers (fail fast when a dependency is hard-down instead of hanging every worker), and timeouts on every external call. Critical caveat: retry only idempotent operations with a bounded attempt count — retrying a non-idempotent side effect double-executes it, retrying a deterministic 400 wastes calls, and unbounded retries turn a brief outage into self-inflicted overload."}>
+State the three questions deployment answers (containerize, scale, tolerate faults), the two controls for
+staying under provider rate limits, and why retries must be bounded and idempotency-aware.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["Exponential total wait base(2^k−1) vs linear kd.", "Why jitter? Token bucket burst C vs average ρ."]} solution={"Why exponential, not linear, backoff: with a fixed delay d, k retries wait k·d (linear), so covering a long outage needs many closely-spaced attempts that keep hammering a struggling service. Exponential backoff waits base·2^i on attempt i, so total wait after k retries is base·(2^0 + 2^1 + ... + 2^(k−1)) = base·(2^k − 1) — it covers an exponentially growing outage window with only k attempts, backing off fast enough to let the dependency recover while keeping added load (attempt count) small. Success probability is the retry-reliability formula: if each independent attempt succeeds with probability p, with up to r retries success is 1−(1−p)^(r+1); e.g. p=0.5, r=2 gives 1−0.5^3 = 0.875. Jitter: if many clients all retry at exactly base·2^i they synchronize into load spikes (a thundering herd); randomizing each delay uniformly in [0, base·2^i] spreads retries out and flattens the aggregate retry rate, which is what actually lets the service recover. Token bucket: a bucket of capacity C refilling at ρ tokens/sec permits an instantaneous burst of up to C calls (you can spend the whole bucket at once) but a long-run average of only ρ (you can't sustain faster than refill) — so you set ρ to the provider's sustained cap to avoid 429s while C absorbs short bursts."}>
+Explain why exponential backoff (total wait $base(2^k-1)$) beats linear backoff, why jitter is needed,
+and what a token bucket of capacity $C$ and refill rate $\rho$ guarantees about burst vs. average rate.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s10-m2-l1-quiz"
+  questions={[
+    {
+      prompt: "The real scaling ceiling for an agent service is usually:",
+      options: [
+        "Local disk space",
+        "The LLM provider's rate limit (requests/tokens per minute) — exceed it and you get HTTP 429",
+        "The number of Docker images",
+        "The length of the system prompt",
+      ],
+      answer: 1,
+      explanation: "Stateless containers scale horizontally, but the provider cap bounds throughput; use client-side limiting plus backoff.",
+    },
+    {
+      prompt: "Exponential backoff is preferred over a fixed delay because:",
+      options: [
+        "It retries faster",
+        "Total wait grows as base(2^k−1), covering a long outage with few attempts and letting the dependency recover, rather than hammering it on a fixed cadence",
+        "It never gives up",
+        "It requires no cap",
+      ],
+      answer: 1,
+      explanation: "Add jitter to avoid synchronized retry storms, and always bound the attempts.",
+    },
+    {
+      prompt: "You should retry an LLM/API call only when:",
+      options: [
+        "Always, for any error",
+        "The fault is transient (429, 5xx, timeout) AND the operation is idempotent — never blindly retry a non-idempotent side effect or a deterministic 400",
+        "The response is a 200",
+        "The prompt is short",
+      ],
+      answer: 1,
+      explanation: "Retrying a non-idempotent side effect double-executes it; retrying a deterministic error just wastes calls.",
+    },
+  ]}
+/>

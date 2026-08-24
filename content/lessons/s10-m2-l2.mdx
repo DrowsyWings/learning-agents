@@ -1,0 +1,239 @@
+## Intuitive explanation
+
+The agent is deployed, durable ([[s10-m1-l1]]), queued ([[s10-m1-l2]]), containerized and fault-tolerant
+([[s10-m2-l1]]). The last job is **operating** it: knowing what it's doing in production, keeping the
+bill and the latency under control, and changing it without breaking users. Three practices:
+
+- **Monitoring** — you can't fix what you can't see. Aggregate the per-run traces ([[s9-m1-l2]]) into
+  live metrics: success rate, error rate, latency, tokens, cost — and alert when they move.
+- **Cost & latency control** — LLM calls cost real money and real seconds, and both scale with usage.
+  You measure them per run, watch the **tails** (not just averages), and pull levers (smaller models,
+  caching, shorter context) to keep them in budget.
+- **Versioning** — a prompt or model change is a deployment that can silently regress quality. You
+  version prompts and agent configs, evaluate a new version on a canary before full rollout, and keep
+  the ability to roll back instantly.
+
+The theme: an agent in production is a *system you steer with data*, not a prompt you wrote once.
+
+## Technical deep dive
+
+**Monitor the four golden signals, agent-flavored.** Track **success/quality** (from the eval + judge
+of [[s9-m1-l1]], run on sampled live traffic), **errors** (rate of failed runs, 429s, tool errors —
+[[s10-m2-l1]]), **latency** (end-to-end and per-step), and **saturation/cost** (queue depth, tokens,
+dollars). Each should have a dashboard and an alert threshold so a regression pages you instead of
+surfacing in user complaints.
+
+**Watch tails, not averages.** Latency and cost are heavy-tailed: a few runs take many steps or huge
+context, dragging the tail far above the mean. Report **percentiles** — p50 (typical), p95/p99 (the bad
+experiences) — because the average hides the users who wait 10×. An SLO like "p95 < 2s" is a far more
+honest target than "average < 1s."
+
+**Control cost and latency deliberately.** Levers, roughly in order of leverage: cache repeatable work
+([[s10-m1-l2]]); route easy tasks to a cheaper/smaller model and reserve the frontier model for hard
+ones ([[s2-m3-l3]]); trim context (it's priced per token — [[s2-m3-l2]]); cap steps and tokens per run
+([[s3-m3-l2]]); and stream to cut *perceived* latency. Measure first — spend where the tokens/seconds
+actually go.
+
+**Version like you mean it.** Treat the prompt and agent config as versioned artifacts (in git, with a
+version id attached to every run's trace, so you can attribute a metric change to a specific version).
+Before rolling a new version to everyone, **evaluate it on a canary** — a small slice of traffic or a
+held-out eval set — compare its success rate to the current version, and roll out only if it's at least
+as good. Keep the old version one switch away for instant rollback.
+
+<Callout variant="key" title="Steer with percentiles and canaries, not averages and hope">
+Monitor tails (p95/p99), not just averages, because the average hides your worst user experiences. And
+never ship a prompt/model change blind: version it, evaluate the new version against the current one on a
+canary, roll out only if it wins, and keep instant rollback. A prompt change is a deployment — treat it
+with the same discipline as a code deploy.
+</Callout>
+
+## Mathematical foundations
+
+**Percentiles over means.** For latencies $x_1,\dots,x_n$, the mean $\bar x$ is dominated by the tail,
+while the $p$-th percentile (nearest-rank: sort ascending, take index $\lceil \frac{p}{100}n\rceil-1$)
+reports the value below which $p\%$ of runs fall — robust to outliers and directly tied to user
+experience. A distribution with $\bar x$ small but $p99$ large is exactly the "mostly fine, some users
+miserable" case a mean would hide.
+
+**Cost model.** With input/output prices $c_{\text{in}},c_{\text{out}}$ per token, one run costs
+$\text{tok}_{\text{in}}c_{\text{in}}+\text{tok}_{\text{out}}c_{\text{out}}$; monthly spend is
+$\approx (\text{runs/mo})\times \overline{\text{cost/run}}$, so halving average tokens *or* routing half
+the runs to a model that's $5\times$ cheaper both cut the bill — measure which term dominates before
+optimizing.
+
+**Canary rollout as a decision under uncertainty.** You observe version A's success rate
+$\hat p_A$ and the canary's $\hat p_B$ over $n$ samples. The gap you can trust is bounded by noise: each
+rate has standard error $\sqrt{\hat p(1-\hat p)/n}$, so a difference of a few points on a small canary
+may be nothing. Roll out B when $\hat p_B > \hat p_A$ by more than that noise band (a two-proportion test
+clears the bar); otherwise keep A. This is the quantitative form of "don't ship a regression" — and why
+canary size matters: a bigger $n$ shrinks the band and lets you detect smaller real improvements.
+
+## Hands-on implementation
+
+A production operations snapshot: aggregate per-run telemetry into **total/average cost** and **p50/p95
+latency** (tails, not just mean), then run a **canary A/B** comparing a new prompt version's success rate
+to the current one to make a rollout decision. All deterministic.
+
+<CodeTutorial
+  title="Cost/latency metrics + a canary rollout decision"
+  exerciseId="monitor-version"
+  language="python"
+  setup={`# No dependencies. Telemetry rows stand in for aggregated production traces.`}
+  starter={`import math
+
+runs = [
+    {"in_tok": 1200, "out_tok": 300, "latency_ms": 820},
+    {"in_tok": 900,  "out_tok": 150, "latency_ms": 640},
+    {"in_tok": 2000, "out_tok": 500, "latency_ms": 1500},
+    {"in_tok": 1100, "out_tok": 200, "latency_ms": 700},
+    {"in_tok": 1500, "out_tok": 400, "latency_ms": 1100},
+]
+PRICE_IN, PRICE_OUT = 5.0, 25.0   # $ per 1M tokens
+
+def run_cost(r):
+    return r["in_tok"] / 1e6 * PRICE_IN + r["out_tok"] / 1e6 * PRICE_OUT
+
+def percentile(values, p):
+    # TODO: nearest-rank. Sort ascending; index = ceil(p/100 * n) - 1 (floored at 0).
+    raise NotImplementedError
+
+total_cost = sum(run_cost(r) for r in runs)
+lat = [r["latency_ms"] for r in runs]
+print("total cost ($):", round(total_cost, 4))
+print("avg cost/run ($):", round(total_cost / len(runs), 4))
+print("p50 latency (ms):", percentile(lat, 50))
+print("p95 latency (ms):", percentile(lat, 95))
+
+version_A = [1, 1, 0, 1, 1, 0, 1, 1, 0, 1]   # 1 = success
+version_B = [1, 1, 1, 1, 0, 1, 1, 1, 1, 1]
+rate_A = sum(version_A) / len(version_A)
+rate_B = sum(version_B) / len(version_B)
+print("version A success:", rate_A)
+print("version B success:", rate_B)
+decision = "roll out B" if rate_B > rate_A else "keep A"
+print("rollout decision:", decision)`}
+  solution={`import math
+
+runs = [
+    {"in_tok": 1200, "out_tok": 300, "latency_ms": 820},
+    {"in_tok": 900,  "out_tok": 150, "latency_ms": 640},
+    {"in_tok": 2000, "out_tok": 500, "latency_ms": 1500},
+    {"in_tok": 1100, "out_tok": 200, "latency_ms": 700},
+    {"in_tok": 1500, "out_tok": 400, "latency_ms": 1100},
+]
+PRICE_IN, PRICE_OUT = 5.0, 25.0
+
+def run_cost(r):
+    return r["in_tok"] / 1e6 * PRICE_IN + r["out_tok"] / 1e6 * PRICE_OUT
+
+def percentile(values, p):
+    s = sorted(values)
+    k = math.ceil(p / 100 * len(s)) - 1
+    return s[max(0, k)]
+
+total_cost = sum(run_cost(r) for r in runs)
+lat = [r["latency_ms"] for r in runs]
+print("total cost ($):", round(total_cost, 4))
+print("avg cost/run ($):", round(total_cost / len(runs), 4))
+print("p50 latency (ms):", percentile(lat, 50))
+print("p95 latency (ms):", percentile(lat, 95))
+
+version_A = [1, 1, 0, 1, 1, 0, 1, 1, 0, 1]
+version_B = [1, 1, 1, 1, 0, 1, 1, 1, 1, 1]
+rate_A = sum(version_A) / len(version_A)
+rate_B = sum(version_B) / len(version_B)
+print("version A success:", rate_A)
+print("version B success:", rate_B)
+decision = "roll out B" if rate_B > rate_A else "keep A"
+print("rollout decision:", decision)`}
+  expectedOutput={`total cost ($): 0.0722
+avg cost/run ($): 0.0144
+p50 latency (ms): 820
+p95 latency (ms): 1500
+version A success: 0.7
+version B success: 0.9
+rollout decision: roll out B`}
+>
+The aggregates give you the operating picture: p50 latency is 820ms but p95 is 1500ms — the tail is
+nearly 2× the median, the kind of gap a mean would hide. The canary shows version B at 0.9 success vs A's
+0.7, so B rolls out. A real system adds a significance check (is a 0.2 gap beyond the noise band for this
+sample size?) and keeps A one switch away for rollback, but the measure-then-decide loop is exactly this.
+</CodeTutorial>
+
+## Real-world applications
+
+Production agent teams run dashboards and alerts on these exact signals (via LangSmith/Langfuse/Datadog
+or a metrics pipeline built on traces — [[s9-m1-l2]]): success/quality on sampled traffic, error and 429
+rates, p50/p95/p99 latency, and token/dollar spend, each with an alert threshold. Cost control is a
+constant discipline — model routing, caching, context trimming, and per-run caps — because an agent that
+silently doubles its context doubles the bill. And every prompt or model change ships like code: a
+versioned artifact, evaluated on a canary or held-out set against the current version, rolled out only if
+it wins, with instant rollback. This closes the loop with Stage 9 — the eval suite and traces you built
+there are the instruments you steer production with here.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="docs" title="Google SRE Book — Monitoring Distributed Systems" source="Google" url="https://sre.google/sre-book/monitoring-distributed-systems/">
+    The four golden signals (latency, traffic, errors, saturation) and why you alert on symptoms and
+    watch percentiles — the monitoring foundation applied to agents here.
+  </Resource>
+  <Resource kind="docs" title="Langfuse — LLM Observability & Metrics" source="Langfuse" url="https://langfuse.com/docs">
+    Tracing, cost/latency/token dashboards, prompt versioning, and evaluation for LLM apps — the
+    productized form of the monitoring + versioning loop in this lesson.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Monitor, control cost/latency, version safely.", "Why percentiles and canaries?"]} solution={"Operating a deployed agent has three practices. (1) Monitoring — aggregate per-run traces into live metrics and alert on them: success/quality (eval + LLM-judge on sampled live traffic), errors (failed-run rate, 429s, tool errors), latency (end-to-end and per-step), and saturation/cost (queue depth, tokens, dollars) — the four golden signals, agent-flavored, each with a dashboard and alert threshold so regressions page you instead of surfacing as user complaints. Watch TAILS (p95/p99), not just averages, because latency/cost are heavy-tailed: a small mean can hide users who wait 10×, so an SLO like 'p95 < 2s' is more honest than 'average < 1s.' (2) Cost & latency control — LLM calls cost money and seconds that scale with usage; measure per run, then pull levers in order of leverage: cache repeatable work, route easy tasks to a cheaper model and reserve the frontier model for hard ones, trim context (priced per token), cap steps/tokens per run, and stream to cut perceived latency — measuring first so you spend where the tokens/seconds actually go. (3) Versioning — treat the prompt and agent config as versioned artifacts (in git, version id on every trace) so a metric change is attributable to a specific version; before full rollout, evaluate a new version on a CANARY (small traffic slice or held-out eval set) against the current one, roll out only if it's at least as good, and keep the old version one switch away for instant rollback. A prompt change is a deployment — give it code-deploy discipline. The theme: an agent in production is a system you steer with data, not a prompt written once."}>
+Describe the three operating practices (monitoring, cost/latency control, versioning), explain why you
+watch percentiles rather than averages, and why a prompt change must go through a canary before rollout.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Nearest-rank percentile; mean hidden by tails.", "Canary gap vs standard error sqrt(p(1−p)/n)."]} solution={"Percentiles over means: for latencies, the mean is dominated by the heavy tail, whereas the p-th percentile (nearest-rank: sort ascending, take index ceil((p/100)·n) − 1) reports the value below which p% of runs fall and is robust to outliers and tied to user experience. In the lesson's data the p50 is 820ms but p95 is 1500ms — the tail is ~2× the median, exactly the 'mostly fine, some users miserable' case a mean hides. Cost model: with per-token prices c_in, c_out, one run costs tok_in·c_in + tok_out·c_out and monthly spend ≈ (runs/month)·(avg cost/run), so you cut the bill by halving average tokens OR routing runs to a cheaper model — measure which term dominates first. Canary as a decision under uncertainty: you observe success rates p̂_A and p̂_B over n canary samples; each rate has standard error sqrt(p̂(1−p̂)/n), so a few-point gap on a small canary can be pure noise. Roll out B only when p̂_B exceeds p̂_A by more than that noise band (a two-proportion test clears the bar); otherwise keep A. This is the quantitative form of 'don't ship a regression,' and it's why canary size matters: larger n shrinks the standard error, letting you detect smaller real improvements with confidence."}>
+Explain why p95/p99 latency is reported instead of the mean (using the lesson's 820ms p50 vs 1500ms
+p95), give the per-run cost model, and state the rule — using the standard error $\sqrt{\hat p(1-\hat
+p)/n}$ — for when a canary's higher success rate justifies rollout.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="s10-m2-l2-quiz"
+  questions={[
+    {
+      prompt: "Why report p95/p99 latency instead of just the average?",
+      options: [
+        "Percentiles are easier to compute",
+        "Latency is heavy-tailed, so the average hides the minority of users with much worse experiences; tails are what an SLO should target",
+        "The average is always wrong",
+        "p95 uses fewer data points",
+      ],
+      answer: 1,
+      explanation: "A small mean with a large p99 is the 'mostly fine, some users miserable' case — steer by tails.",
+    },
+    {
+      prompt: "Before rolling a new prompt version out to all users, you should:",
+      options: [
+        "Ship it immediately since prompts aren't code",
+        "Version it, evaluate it on a canary/held-out set against the current version, roll out only if it's at least as good, and keep instant rollback",
+        "Delete the old version first",
+        "Only change the model, never the prompt",
+      ],
+      answer: 1,
+      explanation: "A prompt change is a deployment that can silently regress quality — give it code-deploy discipline.",
+    },
+    {
+      prompt: "A canary showing version B at 0.72 vs version A at 0.70 over 50 samples should make you:",
+      options: [
+        "Roll out B immediately — it's higher",
+        "Be cautious: the 2-point gap may be within the noise band (standard error ~√(p(1−p)/n)), so you need a larger canary or a significance test before trusting it",
+        "Roll back to an even older version",
+        "Ignore success rate entirely",
+      ],
+      answer: 1,
+      explanation: "Small gaps on small canaries can be noise; a bigger n shrinks the standard error and lets you detect real improvements.",
+    },
+  ]}
+/>
