@@ -1,0 +1,211 @@
+## Intuitive explanation
+
+A language model doesn't output "the answer" — it outputs a **probability distribution** over possible
+next tokens, and sampling ([[s2-m1-l2]]) draws from it. So to reason about models at all, you need the
+probabilistic view: outputs are distributions, predictions are expectations, and *updating a belief when
+new evidence arrives* is **Bayes' theorem**. This is not abstract — it's the shape of inference itself.
+
+Two ideas carry most of the weight:
+
+- A **distribution** assigns probabilities to outcomes (they're non-negative and sum to 1). A model's
+  softmax output *is* a distribution over the vocabulary; a numeric prediction can be an **expectation**
+  (a probability-weighted average of outcomes).
+- **Conditional probability** $P(A\mid B)$ — the probability of $A$ *given* that $B$ happened — and its
+  engine, **Bayes' theorem**, which flips a conditional: it turns "how likely is this evidence if my
+  hypothesis is true" into "how likely is my hypothesis given the evidence." Every spam filter, medical
+  test interpretation, and retrieval-augmented belief update is Bayes in disguise.
+
+## Technical deep dive
+
+**Distributions and expectation.** A discrete distribution $p$ over outcomes $x_1,\dots,x_n$ has
+$p_i\ge 0$ and $\sum_i p_i=1$. Its **expectation** (mean) is $\mathbb E[X]=\sum_i p_i x_i$, the long-run
+average. A model's logits become a distribution via softmax ([[math-l1]]); `argmax` is greedy decoding,
+sampling draws proportionally, and temperature reshapes $p$ before sampling ([[s2-m1-l2]]). Thinking of
+the output as a distribution is what makes sampling, calibration, and uncertainty meaningful.
+
+**Conditional probability and Bayes.** By definition $P(A\mid B)=\frac{P(A\cap B)}{P(B)}$. Rearranging
+the two ways to write $P(A\cap B)$ gives **Bayes' theorem**:
+$$ P(H\mid E)=\frac{P(E\mid H)\,P(H)}{P(E)},\qquad P(E)=\sum_{h}P(E\mid h)P(h). $$
+Read it as: **posterior $\propto$ likelihood $\times$ prior**. $P(H)$ is your belief *before* evidence
+(the prior), $P(E\mid H)$ is how well the hypothesis predicts the evidence (the likelihood), and the
+denominator $P(E)$ — computed by the **law of total probability** over all hypotheses — just normalizes
+so the posterior is a valid distribution.
+
+**Why this matters for agents.** Bayesian updating is the formal model of *revising beliefs with
+evidence*: a retrieval step ([[s5-m3-l1]]) supplies evidence that should shift the agent's answer
+distribution; a diagnostic agent updates a hypothesis as test results arrive; the POMDP belief update of
+[[s4-m2-l2]] is literally Bayes applied each step. The base-rate lesson is crucial: a strong likelihood
+can still yield a modest posterior if the prior is low — ignoring the prior (the **base-rate fallacy**)
+is the most common probabilistic error in interpreting both tests and model confidence.
+
+<Callout variant="key" title="Posterior ∝ likelihood × prior">
+Bayes' theorem is the mathematics of updating a belief with evidence: multiply your prior by how well
+the hypothesis predicts the evidence, then normalize. The prior matters — strong evidence against a rare
+hypothesis can still leave it unlikely (the base-rate fallacy). Every model output is a distribution, and
+every evidence-driven belief update — retrieval, diagnosis, POMDP tracking — is this formula.
+</Callout>
+
+## Mathematical foundations
+
+Take a spam filter: prior $P(\text{spam})=0.3$ (so $P(\text{ham})=0.7$), and the word "free" appears in
+$P(\text{free}\mid\text{spam})=0.8$ of spam but $P(\text{free}\mid\text{ham})=0.1$ of ham. An email
+contains "free." The normalizer is the law of total probability:
+$P(\text{free})=0.8\cdot0.3+0.1\cdot0.7=0.24+0.07=0.31$. Then
+$$ P(\text{spam}\mid\text{free})=\frac{0.8\cdot0.3}{0.31}=\frac{0.24}{0.31}\approx 0.774. $$
+The evidence raised the belief from the $0.30$ prior to $0.77$ — but note it did *not* jump to $0.8$
+(the likelihood); the $0.7$ ham prior holds it down, which is the base rate at work. For distributions,
+logits $z=(2,1,0.5)$ softmax to $p\approx(0.6285,0.2312,0.1402)$ (summing to 1), with `argmax` at index 0;
+and if those three outcomes carry numeric values $(0,1,2)$, the expectation is
+$\mathbb E[X]=0.6285\cdot0+0.2312\cdot1+0.1402\cdot2\approx 0.512$ — a probability-weighted average, the
+quantity a numeric prediction head reports.
+
+## Hands-on implementation
+
+Bayes' theorem on the spam example (prior → posterior via the law of total probability), then the
+distributional view of a model's logits: softmax to a valid distribution, read off the argmax, and
+compute an expectation over outcomes.
+
+<CodeTutorial
+  title="Bayesian belief update + the distribution view of logits"
+  exerciseId="bayes-dist"
+  language="python"
+  setup={`# Requires numpy. Posterior ∝ likelihood × prior, then normalize.`}
+  starter={`import numpy as np
+
+p_spam, p_ham = 0.3, 0.7
+p_free_given_spam, p_free_given_ham = 0.8, 0.1
+
+# TODO: P(free) via law of total probability; then P(spam | free) via Bayes.
+p_free = None
+p_spam_given_free = None
+print("P(free):", round(p_free, 4))
+print("P(spam | free):", round(p_spam_given_free, 4))
+print("posterior > prior:", p_spam_given_free > p_spam)
+
+def softmax(z):
+    z = z - z.max()
+    e = np.exp(z)
+    return e / e.sum()
+
+logits = np.array([2.0, 1.0, 0.5])
+probs = softmax(logits)
+print("token distribution:", np.round(probs, 4).tolist())
+print("sums to 1:", round(float(probs.sum()), 6))
+print("argmax token:", int(np.argmax(probs)))
+
+outcomes = np.array([0.0, 1.0, 2.0])
+print("expected outcome:", round(float(probs @ outcomes), 4))`}
+  solution={`import numpy as np
+
+p_spam, p_ham = 0.3, 0.7
+p_free_given_spam, p_free_given_ham = 0.8, 0.1
+
+p_free = p_free_given_spam * p_spam + p_free_given_ham * p_ham
+p_spam_given_free = p_free_given_spam * p_spam / p_free
+print("P(free):", round(p_free, 4))
+print("P(spam | free):", round(p_spam_given_free, 4))
+print("posterior > prior:", p_spam_given_free > p_spam)
+
+def softmax(z):
+    z = z - z.max()
+    e = np.exp(z)
+    return e / e.sum()
+
+logits = np.array([2.0, 1.0, 0.5])
+probs = softmax(logits)
+print("token distribution:", np.round(probs, 4).tolist())
+print("sums to 1:", round(float(probs.sum()), 6))
+print("argmax token:", int(np.argmax(probs)))
+
+outcomes = np.array([0.0, 1.0, 2.0])
+print("expected outcome:", round(float(probs @ outcomes), 4))`}
+  expectedOutput={`P(free): 0.31
+P(spam | free): 0.7742
+posterior > prior: True
+token distribution: [0.6285, 0.2312, 0.1402]
+sums to 1: 1.0
+argmax token: 0
+expected outcome: 0.5117`}
+>
+Seeing "free" updates the spam belief from the 0.30 prior to 0.774 — up, but held below the 0.8
+likelihood by the ham base rate. The logits become a valid distribution summing to 1 (argmax at token 0),
+and the expectation 0.512 is the probability-weighted average of the outcome values. Both halves — belief
+update and distribution — are the probabilistic lens you read every model through.
+</CodeTutorial>
+
+## Real-world applications
+
+The distribution view underlies everything about sampling, temperature, top-p, and calibration
+([[s2-m1-l2]]): a well-calibrated model's probabilities should match real frequencies, and reading
+outputs as distributions is what makes uncertainty quantifiable. Bayes' theorem is the backbone of
+evidence-based reasoning in agents: belief-state tracking in POMDPs ([[s4-m2-l2]]), updating an answer
+as retrieval brings evidence ([[s5-m3-l1]]), spam/anomaly classification, and A/B test analysis (a
+Bayesian alternative to the frequentist CIs of [[s11-m2-l2]]). The base-rate fallacy is a recurring
+real-world trap — interpreting a "99% accurate" test on a rare condition, or an agent's high confidence
+on a rare event, both require multiplying by the prior.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="course" title="Seeing Theory — a visual intro to probability" source="Brown University" url="https://seeing-theory.brown.edu/">
+    Interactive visualizations of distributions, conditional probability, and Bayesian inference — build
+    the intuition behind the formulas.
+  </Resource>
+  <Resource kind="book" title="Mathematics for Machine Learning (Ch. 6, Probability)" source="Deisenroth, Faisal & Ong" url="https://mml-book.github.io/">
+    Free textbook; the probability chapter covers distributions, expectation, conditional probability,
+    and Bayes with ML framing.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Posterior ∝ likelihood × prior; normalize with total probability.", "What is the base-rate fallacy?"]} solution={"A model's output is a probability DISTRIBUTION over outcomes (non-negative, summing to 1): a softmax over logits is a distribution over the vocabulary, argmax is greedy decoding, and a numeric prediction can be an EXPECTATION E[X] = Σ p_i x_i (probability-weighted average). Conditional probability P(A|B) = P(A∩B)/P(B) is the probability of A given B occurred. Bayes' theorem flips a conditional: P(H|E) = P(E|H)P(H)/P(E), read as posterior ∝ likelihood × prior, where P(H) is the prior belief before evidence, P(E|H) is how well the hypothesis predicts the evidence (likelihood), and P(E) = Σ_h P(E|h)P(h) (law of total probability over all hypotheses) just normalizes the posterior to sum to 1. So updating a belief with evidence = multiply prior by likelihood, then normalize. The base-rate fallacy is ignoring the PRIOR (the base rate) when interpreting evidence: a strong likelihood can still yield a modest posterior if the hypothesis is a priori rare. Example: seeing 'free' with P(free|spam)=0.8 raises spam belief only to 0.774, NOT 0.8, because the 0.7 ham prior holds it down. This is the most common probabilistic error — e.g. over-trusting a '99% accurate' test for a rare condition, or an agent's high confidence on a rare event — and it's why the prior must always be multiplied in. Bayesian updating is also the formal model behind POMDP belief tracking and retrieval-driven answer updates in agents."}>
+Explain the distributional view of a model's output and state Bayes' theorem (posterior ∝ likelihood ×
+prior) including the role of the normalizer, then define the base-rate fallacy with an example.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["P(free) = law of total probability; then P(spam|free) by Bayes.", "Why isn't the posterior 0.8?"]} solution={"Given prior P(spam)=0.3, P(ham)=0.7, and likelihoods P(free|spam)=0.8, P(free|ham)=0.1. First the normalizer by the law of total probability: P(free) = P(free|spam)P(spam) + P(free|ham)P(ham) = 0.8·0.3 + 0.1·0.7 = 0.24 + 0.07 = 0.31. Then Bayes: P(spam|free) = P(free|spam)P(spam)/P(free) = 0.24/0.31 ≈ 0.7742. The evidence raised the belief from the 0.30 prior to 0.77. It does NOT reach 0.8 (the likelihood P(free|spam)) because the posterior must account for the ALTERNATIVE hypothesis: ham is common (prior 0.7), and even though 'free' is rarer in ham (0.1), the 0.07 of ham emails that contain 'free' is a meaningful share of the total 0.31 of all 'free' emails — 0.07/0.31 ≈ 0.23 of 'free' emails are ham. The 0.7 ham base rate pulls the posterior below the likelihood; this is exactly the base-rate effect. If the prior had been P(spam)=0.5 instead, P(free)=0.8·0.5+0.1·0.5=0.45 and P(spam|free)=0.4/0.45≈0.889 — a higher posterior, showing the posterior depends on the prior, not just the likelihood."}>
+Compute $P(\text{free})$ and $P(\text{spam}\mid\text{free})$ for the spam filter (prior 0.3; likelihoods
+0.8 and 0.1), and explain why the posterior is 0.774 rather than the likelihood 0.8.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="math-l3-quiz"
+  questions={[
+    {
+      prompt: "A language model's output at each step is best understood as:",
+      options: [
+        "A single deterministic token",
+        "A probability distribution over the vocabulary (softmax of the logits), from which decoding samples or takes the argmax",
+        "A real number with no constraints",
+        "A fixed lookup",
+      ],
+      answer: 1,
+      explanation: "Reading the output as a distribution is what makes sampling, temperature, calibration, and expectation meaningful.",
+    },
+    {
+      prompt: "Bayes' theorem P(H|E) = P(E|H)P(H)/P(E) says the posterior is proportional to:",
+      options: [
+        "The likelihood alone",
+        "The likelihood times the prior (then normalized by P(E) = Σ_h P(E|h)P(h))",
+        "The prior alone",
+        "The number of hypotheses",
+      ],
+      answer: 1,
+      explanation: "Posterior ∝ likelihood × prior; the denominator is the law of total probability, which just normalizes.",
+    },
+    {
+      prompt: "Seeing 'free' gives P(spam|free) = 0.774, not 0.8, because:",
+      options: [
+        "The math is approximate",
+        "The ham base rate (prior 0.7) holds the posterior below the likelihood — ignoring the prior is the base-rate fallacy",
+        "0.8 is a typo",
+        "Spam is impossible",
+      ],
+      answer: 1,
+      explanation: "A strong likelihood against a not-rare alternative still leaves meaningful posterior mass on the alternative.",
+    },
+  ]}
+/>

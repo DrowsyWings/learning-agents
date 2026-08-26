@@ -1,0 +1,222 @@
+## Intuitive explanation
+
+Three information-theoretic quantities run the training of essentially every modern model, so they're
+worth understanding precisely rather than as magic words:
+
+- **Entropy** $H(p)$ — the average "surprise" (in bits) of a distribution; how uncertain it is. A fair
+  coin has 1 bit of entropy; a loaded coin has less; a certainty has zero.
+- **Cross-entropy** $H(p,q)$ — the average surprise you *actually* incur when reality is $p$ but you
+  predicted with $q$. This is the loss function used to train language models and classifiers: it's
+  *low* exactly when your predicted distribution $q$ matches the truth $p$.
+- **KL divergence** $D_{\mathrm{KL}}(p\Vert q)$ — the *extra* surprise from using $q$ instead of the true
+  $p$; a measure of how far one distribution is from another. It's zero only when $q=p$, and crucially
+  it's **asymmetric** ($D_{\mathrm{KL}}(p\Vert q)\ne D_{\mathrm{KL}}(q\Vert p)$).
+
+The one identity to carry everywhere: **cross-entropy = entropy + KL**, which is exactly why minimizing
+cross-entropy loss drives your model's distribution toward the truth.
+
+## Technical deep dive
+
+**Entropy** $H(p)=-\sum_i p_i\log p_i$ (bits if $\log_2$). It's the expected code length to describe
+samples from $p$ — maximal for the uniform distribution, zero for a point mass. **Cross-entropy**
+$H(p,q)=-\sum_i p_i\log q_i$ is the expected code length when you *encode* $p$'s samples using a code
+optimized for $q$. **KL divergence** is the gap between them:
+$$ D_{\mathrm{KL}}(p\Vert q)=\sum_i p_i\log\frac{p_i}{q_i}=H(p,q)-H(p)\ \ge 0, $$
+with equality iff $p=q$ (Gibbs' inequality). So $H(p,q)=H(p)+D_{\mathrm{KL}}(p\Vert q)$: cross-entropy is
+the irreducible uncertainty of the truth plus the penalty for your model being wrong.
+
+**Why cross-entropy is *the* loss.** In training, $p$ is the one-hot true label (or the data
+distribution) and $q$ is the model's softmax. Since $H(p)$ is fixed by the data, minimizing cross-entropy
+is *identical* to minimizing $D_{\mathrm{KL}}(p\Vert q)$ — i.e. pushing the model's distribution to match
+reality. And for a one-hot target, $H(p,q)=-\log q_{\text{true}}$: the loss is just the negative log
+probability the model assigned to the correct token. That's the language-model training objective in one
+line ([[s1-m3-l1]]).
+
+**Asymmetry and alignment.** $D_{\mathrm{KL}}(p\Vert q)\ne D_{\mathrm{KL}}(q\Vert p)$, and the direction
+encodes different behavior: $D_{\mathrm{KL}}(p\Vert q)$ (forward, "mean-seeking") heavily penalizes $q$
+assigning low probability where $p$ is high (so $q$ must cover all of $p$'s mass); the reverse is
+"mode-seeking." This matters in alignment: RLHF/DPO ([[s11-m1-l1]]) add a **KL penalty** keeping the
+fine-tuned policy close to the reference model, and the choice of direction shapes the result.
+
+<Callout variant="key" title="Cross-entropy = entropy + KL — which is why it's the loss">
+Minimizing cross-entropy loss is identical to minimizing the KL divergence between your model and the
+truth, because the truth's own entropy is a constant. For a one-hot label it reduces to −log(probability
+assigned to the correct token) — the exact objective that trains every language model. And KL is
+asymmetric: D(p‖q) ≠ D(q‖p), a fact that matters wherever a KL penalty constrains a model (RLHF/DPO).
+</Callout>
+
+## Mathematical foundations
+
+With $p=(0.5,0.25,0.25)$: $H(p)=-(0.5\log_2 0.5+2\cdot0.25\log_2 0.25)=-(0.5(-1)+0.5(-2))=1.5$ bits.
+Take a model $q=(0.1,0.2,0.7)$. Cross-entropy
+$H(p,q)=-(0.5\log_2 0.1+0.25\log_2 0.2+0.25\log_2 0.7)\approx 2.370$ bits, and
+$D_{\mathrm{KL}}(p\Vert q)=H(p,q)-H(p)\approx 2.370-1.5=0.870$ bits — you can verify the identity holds
+exactly. Asymmetry: $D_{\mathrm{KL}}(q\Vert p)=\sum q_i\log_2(q_i/p_i)\approx 0.743\ne 0.870$. For a
+one-hot target $p=(1,0,0)$ and model $q=(0.7,0.2,0.1)$, cross-entropy collapses to
+$-\log_2 q_1=-\log_2 0.7\approx 0.515$ bits — precisely the negative log-probability of the correct class,
+confirming that the classification/LM loss is "how surprised was the model by the right answer." Both
+KL values are non-negative, as Gibbs' inequality guarantees, and either would be $0$ only if $q$ equalled
+$p$.
+
+## Hands-on implementation
+
+Compute entropy, cross-entropy, and KL in both directions (to see the asymmetry), verify the identity
+$H(p,q)=H(p)+D_{\mathrm{KL}}(p\Vert q)$, and confirm that cross-entropy to a one-hot target is just
+$-\log_2 q_{\text{true}}$.
+
+<CodeTutorial
+  title="Entropy, cross-entropy, and (asymmetric) KL divergence"
+  exerciseId="entropy-kl"
+  language="python"
+  setup={`# Requires numpy. All quantities in bits (log base 2).`}
+  starter={`import numpy as np
+
+def entropy(p):
+    p = np.asarray(p)
+    return float(-(p * np.log2(p)).sum())
+
+def cross_entropy(p, q):
+    p, q = np.asarray(p), np.asarray(q)
+    return float(-(p * np.log2(q)).sum())
+
+def kl(p, q):
+    # TODO: return sum_i p_i * log2(p_i / q_i).
+    raise NotImplementedError
+
+p = np.array([0.5, 0.25, 0.25])
+q = np.array([0.1, 0.2, 0.7])
+
+print("H(p):", round(entropy(p), 4))
+print("H(p,q) cross-entropy:", round(cross_entropy(p, q), 4))
+print("KL(p||q):", round(kl(p, q), 4))
+print("KL(q||p):", round(kl(q, p), 4))
+print("KL is asymmetric:", round(kl(p, q), 4) != round(kl(q, p), 4))
+print("H(p,q) == H(p) + KL(p||q):",
+      abs(cross_entropy(p, q) - (entropy(p) + kl(p, q))) < 1e-9)
+
+true = np.array([1.0, 0.0, 0.0])
+model = np.array([0.7, 0.2, 0.1])
+print("CE to one-hot:", round(cross_entropy(true, model), 4))
+print("= -log2 q[true]:", round(float(-np.log2(model[0])), 4))`}
+  solution={`import numpy as np
+
+def entropy(p):
+    p = np.asarray(p)
+    return float(-(p * np.log2(p)).sum())
+
+def cross_entropy(p, q):
+    p, q = np.asarray(p), np.asarray(q)
+    return float(-(p * np.log2(q)).sum())
+
+def kl(p, q):
+    p, q = np.asarray(p), np.asarray(q)
+    return float((p * np.log2(p / q)).sum())
+
+p = np.array([0.5, 0.25, 0.25])
+q = np.array([0.1, 0.2, 0.7])
+
+print("H(p):", round(entropy(p), 4))
+print("H(p,q) cross-entropy:", round(cross_entropy(p, q), 4))
+print("KL(p||q):", round(kl(p, q), 4))
+print("KL(q||p):", round(kl(q, p), 4))
+print("KL is asymmetric:", round(kl(p, q), 4) != round(kl(q, p), 4))
+print("H(p,q) == H(p) + KL(p||q):",
+      abs(cross_entropy(p, q) - (entropy(p) + kl(p, q))) < 1e-9)
+
+true = np.array([1.0, 0.0, 0.0])
+model = np.array([0.7, 0.2, 0.1])
+print("CE to one-hot:", round(cross_entropy(true, model), 4))
+print("= -log2 q[true]:", round(float(-np.log2(model[0])), 4))`}
+  expectedOutput={`H(p): 1.5
+H(p,q) cross-entropy: 2.3701
+KL(p||q): 0.8701
+KL(q||p): 0.7432
+KL is asymmetric: True
+H(p,q) == H(p) + KL(p||q): True
+CE to one-hot: 0.5146
+= -log2 q[true]: 0.5146`}
+>
+Cross-entropy (2.370) decomposes exactly into the truth's entropy (1.500) plus the KL penalty (0.870) for
+the model being wrong — the identity that makes cross-entropy the training loss. KL is visibly asymmetric
+(0.870 vs 0.743), and cross-entropy to a one-hot target equals −log₂ of the probability on the correct
+class (0.515) — the per-token language-model loss, exactly.
+</CodeTutorial>
+
+## Real-world applications
+
+Cross-entropy is *the* pretraining and fine-tuning loss for language models and classifiers — every
+gradient step minimizes $-\log q_{\text{true}}$ summed over tokens ([[s1-m3-l1]], [[math-l2]]). Entropy
+shows up in sampling (temperature raises output entropy), in exploration bonuses in RL ([[s11-m1-l1]]),
+and as a confidence/uncertainty signal. KL divergence is everywhere in alignment and training: the KL
+penalty in RLHF and DPO keeps a fine-tuned policy from drifting too far from a reference model
+([[s11-m1-l1]]), variational methods minimize a KL, and distribution-shift monitoring ([[s10-m2-l2]])
+often tracks a divergence. Perplexity — the standard LM evaluation metric — is just $2^{H(p,q)}$,
+exponentiated cross-entropy. These three quantities are the common mathematical language of training and
+alignment.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="book" title="Deep Learning (Ch. 3, Information Theory section)" source="Goodfellow, Bengio & Courville" url="https://www.deeplearningbook.org/contents/prob.html">
+    Free textbook; concise definitions of entropy, cross-entropy, and KL divergence with the
+    machine-learning context.
+  </Resource>
+  <Resource kind="paper" title="Direct Preference Optimization (DPO)" source="Rafailov et al., 2023 (arXiv)" url="https://arxiv.org/abs/2305.18290">
+    A preference-optimization method built around a KL constraint to a reference policy — KL divergence
+    doing real alignment work.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["CE = entropy + KL; H(p) is fixed by data.", "Why is minimizing CE the same as minimizing KL to the truth?"]} solution={"Entropy H(p) = −Σ p_i log p_i is the average surprise / expected code length of distribution p (max for uniform, zero for a point mass) — its intrinsic uncertainty. Cross-entropy H(p,q) = −Σ p_i log q_i is the expected surprise actually incurred when reality is p but you predict/encode with q. KL divergence D(p‖q) = Σ p_i log(p_i/q_i) = H(p,q) − H(p) ≥ 0 (Gibbs' inequality, zero iff p=q) is the EXTRA surprise from using q instead of the true p — a measure of how far q is from p. Hence the key identity: cross-entropy = entropy + KL, H(p,q) = H(p) + D(p‖q). In training, p is the one-hot true label (or data distribution) and q is the model's softmax; since H(p) is fixed by the data (the model can't change the truth's own entropy), minimizing cross-entropy over the model's parameters is IDENTICAL to minimizing D(p‖q) — i.e. pushing the model's distribution to match reality. That's why cross-entropy is THE loss. For a one-hot target it further collapses to H(p,q) = −log q_true, the negative log-probability the model assigned to the correct token — the per-token language-model objective. Finally, KL is asymmetric: D(p‖q) ≠ D(q‖p); the forward direction D(p‖q) is mean-seeking (heavily penalizes q putting low probability where p is high, so q must cover p's mass), the reverse is mode-seeking — a distinction that matters wherever a KL penalty constrains a model (RLHF/DPO keep the policy close to a reference)."}>
+Define entropy, cross-entropy, and KL divergence, state the identity relating them, and explain why
+minimizing cross-entropy loss is equivalent to minimizing the KL divergence between model and truth.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["Compute H(p), H(p,q), KL both ways for p=(.5,.25,.25), q=(.1,.2,.7).", "Show CE to one-hot = −log q_true."]} solution={"Use log base 2 (bits). For p=(0.5,0.25,0.25): H(p) = −(0.5·log2 0.5 + 0.25·log2 0.25 + 0.25·log2 0.25) = −(0.5·(−1) + 0.25·(−2) + 0.25·(−2)) = −(−0.5 − 0.5 − 0.5) = 1.5 bits. For q=(0.1,0.2,0.7): H(p,q) = −(0.5·log2 0.1 + 0.25·log2 0.2 + 0.25·log2 0.7) = −(0.5·(−3.3219) + 0.25·(−2.3219) + 0.25·(−0.5146)) = −(−1.6610 − 0.5805 − 0.1286) = 2.370 bits. KL(p‖q) = H(p,q) − H(p) = 2.370 − 1.5 = 0.870 bits (equivalently Σ p_i log2(p_i/q_i)). Reverse: KL(q‖p) = Σ q_i log2(q_i/p_i) = 0.1·log2(0.1/0.5) + 0.2·log2(0.2/0.25) + 0.7·log2(0.7/0.25) = 0.1·(−2.3219) + 0.2·(−0.3219) + 0.7·(1.4854) = −0.2322 − 0.0644 + 1.0398 = 0.743 bits ≠ 0.870 — KL is asymmetric. Both are ≥ 0 (Gibbs), equal 0 only if q=p. One-hot case p=(1,0,0), model q=(0.7,0.2,0.1): H(p,q) = −(1·log2 0.7 + 0·log2 0.2 + 0·log2 0.1) = −log2 0.7 ≈ 0.5146 bits — the zero-weighted terms drop out, leaving exactly −log2 of the probability on the correct class, which is the per-token LM/classification loss. (Perplexity would be 2^{H(p,q)}.)"}>
+For $p=(0.5,0.25,0.25)$ and $q=(0.1,0.2,0.7)$ compute $H(p)$, $H(p,q)$, and $D_{\mathrm{KL}}$ in both
+directions (showing asymmetry), then show that cross-entropy to a one-hot target reduces to $-\log_2
+q_{\text{true}}$.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="math-l4-quiz"
+  questions={[
+    {
+      prompt: "The identity H(p,q) = H(p) + D_KL(p‖q) explains why:",
+      options: [
+        "Entropy is always zero",
+        "Minimizing cross-entropy loss equals minimizing the KL divergence to the truth, since H(p) is fixed by the data",
+        "KL is symmetric",
+        "Models need no training",
+      ],
+      answer: 1,
+      explanation: "Cross-entropy = irreducible entropy of the truth + the penalty for being wrong; only the KL term is reducible.",
+    },
+    {
+      prompt: "For a one-hot target, the cross-entropy loss reduces to:",
+      options: [
+        "The entropy of the model",
+        "−log(probability the model assigned to the correct token) — the per-token language-model objective",
+        "The number of tokens",
+        "Zero always",
+      ],
+      answer: 1,
+      explanation: "The zero-weighted terms drop out, leaving −log q_true — how surprised the model was by the right answer.",
+    },
+    {
+      prompt: "KL divergence D_KL(p‖q) is:",
+      options: [
+        "Symmetric and can be negative",
+        "Non-negative (zero iff p=q) and asymmetric — D(p‖q) ≠ D(q‖p) in general",
+        "Always equal to the entropy",
+        "Only defined for uniform distributions",
+      ],
+      answer: 1,
+      explanation: "Gibbs' inequality gives non-negativity; the asymmetry matters for KL penalties in RLHF/DPO.",
+    },
+  ]}
+/>

@@ -1,0 +1,225 @@
+## Intuitive explanation
+
+Every modern AI system is, underneath, **linear algebra**: text becomes vectors, a transformer layer is
+a pile of matrix multiplications, and "how similar are these two things?" is a **dot product**. You don't
+need to love proofs, but you do need fluency with four operations, because they're the vocabulary
+everything else is written in:
+
+- A **vector** is a list of numbers — an embedding, a token representation, a direction in space.
+- The **dot product** $a\cdot b=\sum_i a_i b_i$ measures *alignment*: large and positive when two vectors
+  point the same way, zero when they're perpendicular (unrelated), negative when opposed. This single
+  idea *is* semantic similarity ([[s5-m2-l1]]).
+- A **matrix multiply** applies a whole bank of dot products at once — it's how a layer transforms every
+  token in parallel.
+- A **norm** $\lVert a\rVert$ is a vector's length, used to *normalize* so we compare direction, not
+  magnitude (cosine similarity).
+
+Get comfortable here and the attention mechanism, embeddings, and gradients all stop being mysterious —
+they're just these operations composed.
+
+## Technical deep dive
+
+**Dot product and cosine.** For $a,b\in\mathbb R^d$, $a\cdot b=\lVert a\rVert\lVert b\rVert\cos\theta$,
+so the dot product bundles *both* magnitude and the angle between the vectors. Divide it out and you get
+**cosine similarity** $\cos\theta=\frac{a\cdot b}{\lVert a\rVert\lVert b\rVert}\in[-1,1]$ — pure
+directional similarity, which is why vector search ([[s5-m2-l1]]) ranks by cosine.
+
+**Matrix multiply.** $(XW)_{ij}=\sum_k X_{ik}W_{kj}$ — each output entry is a dot product of a row of $X$
+with a column of $W$. A linear layer $XW$ therefore computes, for every input row (token) simultaneously,
+its dot product against every column of the weight matrix. The shapes must line up ($X$ is
+$n\times d$, $W$ is $d\times m$, giving $n\times m$), and that shape discipline is most of debugging deep
+learning code.
+
+**Scaled dot-product attention** — the operation at the heart of transformers — is nothing but these
+pieces ([[s1-m3-l3]]):
+$$ \text{Attention}(Q,K,V)=\operatorname{softmax}\!\Big(\tfrac{QK^\top}{\sqrt{d}}\Big)V. $$
+$QK^\top$ is all query-key dot products (how much each token should attend to each other token), $\sqrt
+d$ rescales so the scores don't blow up with dimension, softmax ([[s2-m1-l2]]) turns scores into a
+weight distribution, and multiplying by $V$ takes a weighted average of value vectors. Three of this
+lesson's four operations, composed.
+
+<Callout variant="key" title="The dot product is similarity; attention is dot products + softmax">
+If you internalize one thing: a dot product measures how aligned two vectors are, and that is exactly
+what "similarity" means for embeddings and what a query-key score means in attention. A transformer layer
+is matrix multiplies (banks of dot products) and a softmax over scores. The algebra isn't decoration —
+it <em>is</em> the model.
+</Callout>
+
+## Mathematical foundations
+
+Write $a\cdot b=\sum_{i=1}^d a_ib_i$. With $a=(1,2,3)$ and $b=(2,4,6)=2a$, $a\cdot b=2+8+18=28$ and
+$\cos\theta=\frac{28}{\lVert a\rVert\lVert b\rVert}=1$ (identical direction); with $c=(3,0,-1)$,
+$a\cdot c=3+0-3=0$ so $\cos\theta=0$ (orthogonal — unrelated). The $L_2$ norm is
+$\lVert a\rVert=\sqrt{a\cdot a}=\sqrt{14}\approx 3.742$. For attention with one query $q=(1,0)$ and keys
+$k_1=(1,0),k_2=(0,1)$ in $d=2$: raw scores are $q\cdot k_1=1,\ q\cdot k_2=0$; scaled by $1/\sqrt 2$ they
+are $(0.707,0)$; softmax gives weights $\big(\frac{e^{0.707}}{e^{0.707}+e^{0}},\frac{e^{0}}{\cdots}\big)\approx(0.670,0.330)$,
+and the output is $0.670\,v_1+0.330\,v_2$. The scaling by $1/\sqrt d$ matters because the variance of a
+dot product of two random $d$-vectors grows linearly in $d$; without the $\sqrt d$ denominator, large-$d$
+scores push softmax into a near-one-hot regime with vanishing gradients, which is the precise reason the
+"scaled" appears in "scaled dot-product attention."
+
+## Hands-on implementation
+
+The four operations and then attention assembled from them, in NumPy. Watch the aligned vectors score
+28 (cosine 1.0), the orthogonal pair score 0, and the attention weights come out as a distribution over
+the two keys.
+
+<CodeTutorial
+  title="Dot products, norms, and scaled dot-product attention"
+  exerciseId="linalg-attention"
+  language="python"
+  setup={`# Requires numpy (pip install numpy). The ops inside every transformer layer.`}
+  starter={`import numpy as np
+
+a = np.array([1.0, 2.0, 3.0])
+b = np.array([2.0, 4.0, 6.0])      # = 2a, aligned
+c = np.array([3.0, 0.0, -1.0])     # orthogonal to a
+print("a.b (aligned):", float(a @ b))
+print("a.c (orthogonal):", float(a @ c))
+print("||a||:", round(float(np.linalg.norm(a)), 4))
+
+def cosine(x, y):
+    return float(x @ y / (np.linalg.norm(x) * np.linalg.norm(y)))
+print("cos(a,b):", round(cosine(a, b), 4))
+print("cos(a,c):", round(cosine(a, c), 4))
+
+def softmax(z, axis=-1):
+    z = z - z.max(axis=axis, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=axis, keepdims=True)
+
+Q = np.array([[1.0, 0.0]])                 # 1 query, d=2
+K = np.array([[1.0, 0.0], [0.0, 1.0]])     # 2 keys
+V = np.array([[10.0, 0.0], [0.0, 20.0]])   # 2 values
+d = Q.shape[1]
+# TODO: scores = Q K^T / sqrt(d); weights = softmax(scores); out = weights @ V
+scores = None
+weights = None
+out = None
+print("attention scores:", np.round(scores, 4).tolist())
+print("attention weights:", np.round(weights, 4).tolist())
+print("attention output:", np.round(out, 4).tolist())`}
+  solution={`import numpy as np
+
+a = np.array([1.0, 2.0, 3.0])
+b = np.array([2.0, 4.0, 6.0])
+c = np.array([3.0, 0.0, -1.0])
+print("a.b (aligned):", float(a @ b))
+print("a.c (orthogonal):", float(a @ c))
+print("||a||:", round(float(np.linalg.norm(a)), 4))
+
+def cosine(x, y):
+    return float(x @ y / (np.linalg.norm(x) * np.linalg.norm(y)))
+print("cos(a,b):", round(cosine(a, b), 4))
+print("cos(a,c):", round(cosine(a, c), 4))
+
+def softmax(z, axis=-1):
+    z = z - z.max(axis=axis, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=axis, keepdims=True)
+
+Q = np.array([[1.0, 0.0]])
+K = np.array([[1.0, 0.0], [0.0, 1.0]])
+V = np.array([[10.0, 0.0], [0.0, 20.0]])
+d = Q.shape[1]
+scores = Q @ K.T / np.sqrt(d)
+weights = softmax(scores)
+out = weights @ V
+print("attention scores:", np.round(scores, 4).tolist())
+print("attention weights:", np.round(weights, 4).tolist())
+print("attention output:", np.round(out, 4).tolist())`}
+  expectedOutput={`a.b (aligned): 28.0
+a.c (orthogonal): 0.0
+||a||: 3.7417
+cos(a,b): 1.0
+cos(a,c): 0.0
+attention scores: [[0.7071, 0.0]]
+attention weights: [[0.6698, 0.3302]]
+attention output: [[6.6976, 6.6048]]`}
+>
+The aligned vectors score 28 with cosine 1.0; the orthogonal pair scores exactly 0. Then attention falls
+right out: `Q @ K.T / sqrt(d)` gives scores `[0.707, 0]`, softmax turns them into weights `[0.670, 0.330]`,
+and `weights @ V` returns the weighted average of the value vectors. That is a transformer's core
+computation — built entirely from dot products, a scale, a softmax, and a matmul.
+</CodeTutorial>
+
+## Real-world applications
+
+These operations run billions of times per forward pass. Embeddings and semantic/vector search rank by
+dot product or cosine ([[s5-m2-l1]]); every attention head computes $QK^\top$ scores and a value average;
+every linear/MLP layer is a matrix multiply; normalization layers rescale by norms. Understanding them
+is what lets you read model code, debug a shape mismatch (the most common deep-learning bug), reason
+about why attention costs $O(n^2)$ in sequence length (the $QK^\top$ matrix is $n\times n$), and
+understand quantization/low-rank tricks like LoRA ([[s2-m3-l1]]) that approximate these matrices more
+cheaply. Fluency here is the price of admission to everything downstream.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="course" title="Essence of Linear Algebra" source="3Blue1Brown" url="https://www.3blue1brown.com/topics/linear-algebra">
+    A visual, geometric build of vectors, matrices, dot products, and linear transformations — the
+    intuition behind every operation in this lesson.
+  </Resource>
+  <Resource kind="paper" title="Attention Is All You Need" source="Vaswani et al., 2017 (arXiv)" url="https://arxiv.org/abs/1706.03762">
+    The transformer paper; Section 3.2 defines scaled dot-product attention exactly as assembled here,
+    including the 1/√d scaling.
+  </Resource>
+  <Resource kind="book" title="Mathematics for Machine Learning" source="Deisenroth, Faisal & Ong" url="https://mml-book.github.io/">
+    Free textbook; Part I covers vectors, matrices, norms, and inner products with ML motivation
+    throughout.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="easy" required={true} hints={["Dot product bundles magnitude and angle.", "Which three ops build attention?"]} solution={"A dot product a·b = Σ a_i b_i measures the ALIGNMENT of two vectors: by the identity a·b = ||a||·||b||·cosθ it bundles both their magnitudes and the angle between them — large positive when they point the same way, zero when perpendicular (unrelated), negative when opposed. This is precisely what 'similarity' means for embeddings, which is why vector/semantic search ranks results by dot product or, after dividing out the magnitudes, cosine similarity cosθ = (a·b)/(||a||·||b||) ∈ [−1,1] (pure directional similarity). Scaled dot-product attention, Attention(Q,K,V) = softmax(QKᵀ/√d)·V, is built from three of the four core operations: (1) a MATRIX MULTIPLY QKᵀ computes every query-key dot product at once (how much each token should attend to each other token); (2) a SCALE by 1/√d keeps the scores from growing with dimension (dot-product variance grows ~linearly in d, and without the √d the softmax saturates toward one-hot with vanishing gradients); and (3) a SOFTMAX turns the scores into a weight distribution, which then (via another matmul) takes a weighted average of the value vectors V. So 'similarity' and 'attention' are the same dot-product idea — attention is just dot products, a scale, a softmax, and a matmul composed."}>
+Explain what a dot product measures and its connection to cosine similarity, then name the operations
+that compose scaled dot-product attention and the role of each.
+</Exercise>
+
+<Exercise kind="math" difficulty="medium" hints={["Compute QK^T/√d, softmax, then weighted V.", "Why divide by √d?"]} solution={"For query q=(1,0) and keys k1=(1,0), k2=(0,1) with d=2: raw scores are q·k1 = 1 and q·k2 = 0. Scale by 1/√d = 1/√2 ≈ 0.7071: scaled scores (0.7071, 0). Softmax: weights = (e^0.7071, e^0)/(e^0.7071 + e^0) = (2.0281, 1)/3.0281 ≈ (0.6698, 0.3302) — a distribution over the two keys favoring key 1 (the aligned one). Output = 0.6698·v1 + 0.3302·v2; with v1=(10,0), v2=(0,20): (0.6698·10, 0.3302·20) = (6.698, 6.604). Why divide by √d: a dot product of two vectors whose entries are roughly independent with unit variance has variance that grows LINEARLY in the dimension d (it's a sum of d product terms), so its standard deviation grows like √d. If you feed un-scaled scores of magnitude ~√d into softmax, for large d the largest score dominates and softmax saturates toward a one-hot vector, where its gradient (the Jacobian) is near zero — training stalls. Dividing by √d normalizes the score variance back to O(1) regardless of d, keeping softmax in a well-conditioned regime with useful gradients. That is exactly why the mechanism is called SCALED dot-product attention."}>
+With query $q=(1,0)$ and keys $k_1=(1,0),k_2=(0,1)$ ($d=2$), compute the scaled scores, the softmax
+attention weights, and (with $v_1=(10,0),v_2=(0,20)$) the output. Then explain why the $1/\sqrt d$ scaling
+is needed.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="math-l1-quiz"
+  questions={[
+    {
+      prompt: "The dot product a·b of two embedding vectors measures:",
+      options: [
+        "Their total length",
+        "Their alignment/similarity (a·b = ||a||·||b||·cosθ) — the basis of semantic and vector search",
+        "The number of dimensions",
+        "Always a value in [0,1]",
+      ],
+      answer: 1,
+      explanation: "Zero means orthogonal/unrelated; dividing out the magnitudes gives cosine similarity in [−1,1].",
+    },
+    {
+      prompt: "Scaled dot-product attention softmax(QKᵀ/√d)V is built from:",
+      options: [
+        "A convolution and a pooling layer",
+        "A matrix multiply (QKᵀ dot-product scores), a 1/√d scale, a softmax over scores, and a weighted sum of values",
+        "A single nonlinearity",
+        "A recurrent loop",
+      ],
+      answer: 1,
+      explanation: "It's just dot products, a scale, a softmax, and a matmul composed — the core transformer operation.",
+    },
+    {
+      prompt: "Why divide the attention scores by √d?",
+      options: [
+        "To save memory",
+        "Dot-product variance grows ~linearly in d, so without the √d scale softmax saturates toward one-hot and gradients vanish for large d",
+        "To make the scores integers",
+        "Because d is always 2",
+      ],
+      answer: 1,
+      explanation: "The scaling keeps score variance O(1) so softmax stays in a well-conditioned, trainable regime.",
+    },
+  ]}
+/>

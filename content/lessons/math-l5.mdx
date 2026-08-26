@@ -1,0 +1,217 @@
+## Intuitive explanation
+
+Training a model is **optimization**: find the parameters that minimize a loss. The universal algorithm
+is **gradient descent** — stand on the loss surface, compute the gradient (the uphill direction,
+[[math-l2]]), and take a step the *opposite* way. Repeat. Each step lowers the loss a little; enough
+steps and you reach a minimum.
+
+Two questions decide whether this works:
+
+- **How big a step?** The **learning rate** controls step size. Too small and training crawls; too large
+  and you overshoot and *diverge* — the loss explodes instead of shrinking. There's a precise threshold,
+  and knowing it demystifies learning-rate tuning.
+- **What does the landscape look like?** A **convex** loss is bowl-shaped: one global minimum, and
+  gradient descent is guaranteed to find it. Most deep-learning losses are **non-convex** (many hills and
+  valleys), so there are no such guarantees — yet gradient descent works remarkably well in practice,
+  which is one of the field's happy surprises.
+
+## Technical deep dive
+
+**The update rule.** $x_{t+1}=x_t-\eta\,\nabla f(x_t)$, where $\eta$ is the learning rate. The gradient
+points uphill, so subtracting it moves downhill; $\eta$ scales how far. Variants you've met — SGD
+(gradient on a minibatch), momentum, Adam — all refine *how* the step is chosen, but this is the core.
+
+**Convexity.** A function is convex if its graph lies below any chord (equivalently, its Hessian is
+positive semidefinite everywhere). Convex problems are the "easy" case: **any local minimum is global**,
+so gradient descent can't get stuck in a bad valley. Linear/logistic regression and SVMs are convex;
+deep networks are not. The practical upshot: for convex losses you reason about *guaranteed* convergence;
+for non-convex ones you rely on good initialization, normalization, and the empirical fact that
+large-network loss surfaces have many *good-enough* minima.
+
+**The learning-rate threshold.** For a quadratic $f(x)=\tfrac12 x^\top A x-b^\top x$ (the local model of
+any smooth loss near a minimum, via its Hessian $A$), gradient descent converges **iff**
+$0<\eta<\tfrac{2}{L}$, where $L$ is the largest eigenvalue of $A$ (the curvature in the steepest
+direction). Above $2/L$ the iteration *amplifies* error each step and diverges. This is the exact, often
+-unstated reason a learning rate that's "too high" blows up — and why the right $\eta$ depends on the
+curvature of your loss.
+
+<Callout variant="key" title="Descend against the gradient; the step size has a hard stability limit">
+Gradient descent steps against the gradient by a factor η. For a quadratic with top curvature L, it
+converges only when η < 2/L and diverges above it — the precise mathematics behind "the learning rate was
+too high." Convex losses guarantee gradient descent finds the global minimum; deep-learning losses are
+non-convex, so convergence is empirical, not guaranteed — which is why initialization and normalization
+matter.
+</Callout>
+
+## Mathematical foundations
+
+For $f(x)=\tfrac12 x^\top A x-b^\top x$ with $A$ symmetric positive-definite, $\nabla f(x)=Ax-b$, so the
+unique minimum solves $Ax^\star=b$, i.e. $x^\star=A^{-1}b$. Gradient descent gives
+$x_{t+1}=x_t-\eta(Ax_t-b)$; subtracting $x^\star$ and using $b=Ax^\star$ yields the error recursion
+$e_{t+1}=(I-\eta A)\,e_t$, where $e_t=x_t-x^\star$. Diagonalizing $A$ (eigenvalues
+$\lambda_1,\dots,\lambda_n$), each error component evolves as $(1-\eta\lambda_i)^t$, which decays to zero
+**iff** $|1-\eta\lambda_i|<1$ for all $i$, i.e. $0<\eta<2/\lambda_{\max}=2/L$. With
+$A=\operatorname{diag}(3,1)$ and $b=(3,2)$: $x^\star=(1,2)$, $L=3$, so the stability bound is $2/3\approx
+0.667$. A learning rate $\eta=0.3$ (below the bound) converges to $(1,2)$; $\eta=0.8$ (above it) has
+$|1-0.8\cdot3|=|-1.4|=1.4>1$, so that component grows by $1.4\times$ per step and the iterate blows up.
+The **convergence speed** is governed by the *slowest* component, $|1-\eta\lambda_{\min}|$ — which is why
+a large **condition number** $\kappa=\lambda_{\max}/\lambda_{\min}$ (an ill-conditioned, stretched bowl)
+makes plain gradient descent slow, the problem momentum and adaptive methods target.
+
+## Hands-on implementation
+
+Gradient descent on a convex quadratic: confirm the closed-form optimum $x^\star=A^{-1}b$, watch a
+well-chosen learning rate converge to it, compute the stability bound $2/L$ from the top eigenvalue, and
+watch a learning rate above the bound diverge.
+
+<CodeTutorial
+  title="Gradient descent, the learning-rate bound, and divergence"
+  exerciseId="gradient-descent"
+  language="python"
+  setup={`# Requires numpy. A convex quadratic: one global minimum at x* = A^{-1} b.`}
+  starter={`import numpy as np
+
+A = np.array([[3.0, 0.0], [0.0, 1.0]])    # convex (positive-definite)
+b = np.array([3.0, 2.0])
+x_star = np.linalg.solve(A, b)
+
+def grad(x):
+    # TODO: gradient of f(x) = 0.5 x^T A x - b^T x is A x - b.
+    raise NotImplementedError
+
+def gd(lr, steps=20, x0=None):
+    x = np.zeros(2) if x0 is None else x0.copy()
+    for _ in range(steps):
+        x = x - lr * grad(x)
+    return x
+
+print("optimum x*:", np.round(x_star, 4).tolist())
+
+x_good = gd(lr=0.3, steps=50)
+print("lr=0.3 after 50 steps:", np.round(x_good, 4).tolist())
+print("converged:", bool(np.allclose(x_good, x_star, atol=1e-3)))
+
+L = float(np.max(np.linalg.eigvalsh(A)))
+print("L (max eigenvalue):", round(L, 4))
+print("stable lr bound 2/L:", round(2 / L, 4))
+
+x_bad = gd(lr=0.8, steps=30)
+print("lr=0.8 diverges (||x|| huge):", bool(np.linalg.norm(x_bad) > 1e3))`}
+  solution={`import numpy as np
+
+A = np.array([[3.0, 0.0], [0.0, 1.0]])
+b = np.array([3.0, 2.0])
+x_star = np.linalg.solve(A, b)
+
+def grad(x):
+    return A @ x - b
+
+def gd(lr, steps=20, x0=None):
+    x = np.zeros(2) if x0 is None else x0.copy()
+    for _ in range(steps):
+        x = x - lr * grad(x)
+    return x
+
+print("optimum x*:", np.round(x_star, 4).tolist())
+
+x_good = gd(lr=0.3, steps=50)
+print("lr=0.3 after 50 steps:", np.round(x_good, 4).tolist())
+print("converged:", bool(np.allclose(x_good, x_star, atol=1e-3)))
+
+L = float(np.max(np.linalg.eigvalsh(A)))
+print("L (max eigenvalue):", round(L, 4))
+print("stable lr bound 2/L:", round(2 / L, 4))
+
+x_bad = gd(lr=0.8, steps=30)
+print("lr=0.8 diverges (||x|| huge):", bool(np.linalg.norm(x_bad) > 1e3))`}
+  expectedOutput={`optimum x*: [1.0, 2.0]
+lr=0.3 after 50 steps: [1.0, 2.0]
+converged: True
+L (max eigenvalue): 3.0
+stable lr bound 2/L: 0.6667
+lr=0.8 diverges (||x|| huge): True`}
+>
+Gradient descent at `lr=0.3` walks to the true optimum `(1, 2)`. The top eigenvalue is 3, so the
+stability bound is `2/3 ≈ 0.667`; a learning rate of `0.8` exceeds it, the error in the high-curvature
+direction grows by `1.4×` each step, and the iterate explodes. That threshold — `η < 2/L` — is the exact
+reason a too-large learning rate diverges, and why the safe rate depends on the loss's curvature.
+</CodeTutorial>
+
+## Real-world applications
+
+Gradient descent (as SGD/Adam over minibatches) trains essentially every neural network, including every
+LLM — the whole of pretraining and fine-tuning ([[s1-m2-l2]], [[s2-m3-l1]]) is this loop at scale. The
+$\eta<2/L$ stability intuition is why learning-rate warmup, decay schedules, and gradient clipping exist:
+they keep steps within the stable region as curvature changes during training. The condition-number story
+explains why **normalization** (batch/layer norm) and **adaptive optimizers** (Adam) help so much — they
+effectively flatten an ill-conditioned bowl so a single learning rate works across directions. And the
+convex/non-convex distinction frames expectations: you won't *prove* an LLM reached a global optimum, but
+good initialization, normalization, and scale make gradient descent find excellent solutions anyway —
+the empirical foundation the whole field rests on.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="book" title="Convex Optimization" source="Boyd & Vandenberghe (Stanford, free PDF)" url="https://web.stanford.edu/~boyd/cvxbook/">
+    The standard reference on convexity, why convex problems are tractable, and gradient methods — the
+    rigorous version of this lesson's optimization theory.
+  </Resource>
+  <Resource kind="paper" title="An Overview of Gradient Descent Optimization Algorithms" source="Sebastian Ruder, 2016 (arXiv)" url="https://arxiv.org/abs/1609.04747">
+    A clear survey of SGD, momentum, Adam, and friends — how the basic update rule is refined for deep
+    learning, and why learning rate and conditioning matter.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Update x−η∇f; convex vs non-convex guarantees.", "What is the learning-rate stability threshold and why?"]} solution={"Gradient descent minimizes a loss by repeatedly stepping AGAINST the gradient: x_{t+1} = x_t − η∇f(x_t), where the gradient points uphill (steepest increase) so subtracting it moves downhill, and the learning rate η scales the step. Two things decide whether it works. (1) Landscape: a CONVEX loss is bowl-shaped (graph below any chord / Hessian positive semidefinite everywhere), and its key property is that ANY local minimum is global — so gradient descent is guaranteed to find the global optimum (linear/logistic regression, SVMs). Deep-learning losses are NON-CONVEX (many hills and valleys), so there is no such guarantee; convergence to a good solution is empirical, relying on good initialization, normalization, scale, and the fact that large networks have many good-enough minima. (2) Step size: there is a hard STABILITY THRESHOLD. Near a minimum any smooth loss looks quadratic with Hessian A; gradient descent's error obeys e_{t+1} = (I − ηA)e_t, so each eigen-component evolves as (1 − ηλ_i)^t and decays only if |1 − ηλ_i| < 1 for all i, i.e. 0 < η < 2/L where L = λ_max is the largest curvature. Below 2/L it converges; above it the high-curvature component is amplified each step and the loss diverges — the exact reason a learning rate that's 'too high' blows up. Convergence SPEED is set by the slowest component |1 − ηλ_min|, so a large condition number κ = λ_max/λ_min (a stretched, ill-conditioned bowl) makes plain GD slow — the problem that momentum, adaptive optimizers (Adam), and normalization address."}>
+Describe the gradient-descent update and the convex-vs-non-convex distinction (and what each implies for
+convergence), then state the learning-rate stability threshold $\eta<2/L$ and why exceeding it diverges.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["Error recursion e_{t+1}=(I−ηA)e_t; component (1−ηλ_i)^t.", "For A=diag(3,1), find x*, the bound, and why 0.8 diverges."]} solution={"For f(x) = ½ xᵀA x − bᵀx with A symmetric positive-definite, ∇f(x) = A x − b, so the unique minimum solves A x* = b, x* = A⁻¹b. Gradient descent: x_{t+1} = x_t − η(A x_t − b). Subtract x* and use b = A x*: x_{t+1} − x* = x_t − x* − ηA(x_t − x*), i.e. the error recursion e_{t+1} = (I − ηA)e_t with e_t = x_t − x*. Diagonalizing A with eigenvalues λ_i, each error component evolves independently as (1 − ηλ_i)^t, which decays to 0 iff |1 − ηλ_i| < 1 for every i. |1 − ηλ| < 1 ⟺ −1 < 1 − ηλ < 1 ⟺ 0 < ηλ < 2 ⟺ 0 < η < 2/λ; requiring this for all i gives the global condition 0 < η < 2/λ_max = 2/L. For A = diag(3,1), b = (3,2): x* = A⁻¹b = (3/3, 2/1) = (1, 2); eigenvalues are 3 and 1, so L = 3 and the stability bound is 2/L = 2/3 ≈ 0.667. With η = 0.3 (< 0.667): components decay as |1−0.3·3| = 0.1 and |1−0.3·1| = 0.7, both < 1, so GD converges to (1,2). With η = 0.8 (> 0.667): |1 − 0.8·3| = |−1.4| = 1.4 > 1, so the first component GROWS by 1.4× per step — after 30 steps ~1.4³⁰ ≈ 2.4×10⁴ — and the iterate diverges, even though the second component (|1−0.8·1| = 0.2) would converge. Divergence in a SINGLE direction is enough to blow up. Convergence rate is set by the slowest surviving component, max_i |1 − ηλ_i|, so ill-conditioned A (large λ_max/λ_min) forces a small η and slow progress."}>
+Derive the error recursion $e_{t+1}=(I-\eta A)e_t$ for a quadratic, show convergence requires $0<\eta<2/L$,
+and for $A=\operatorname{diag}(3,1),\,b=(3,2)$ find $x^\star$, the stability bound, and why $\eta=0.8$
+diverges.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="math-l5-quiz"
+  questions={[
+    {
+      prompt: "Gradient descent updates parameters by:",
+      options: [
+        "Adding the gradient scaled by η",
+        "Subtracting the gradient scaled by η (x − η∇f): the gradient points uphill, so stepping against it moves downhill",
+        "Setting them to the gradient",
+        "Multiplying by the Hessian",
+      ],
+      answer: 1,
+      explanation: "η is the learning rate controlling step size; variants (SGD, momentum, Adam) refine how the step is chosen.",
+    },
+    {
+      prompt: "For a quadratic loss with largest curvature L, gradient descent converges if and only if:",
+      options: [
+        "η > 2/L",
+        "0 < η < 2/L — above this the error in the steepest direction is amplified each step and the loss diverges",
+        "η = L",
+        "η is any positive number",
+      ],
+      answer: 1,
+      explanation: "This is the exact mathematics behind a learning rate being 'too high'; the safe rate depends on curvature.",
+    },
+    {
+      prompt: "The key property of a convex loss (vs. the non-convex losses of deep nets) is:",
+      options: [
+        "It has no minimum",
+        "Any local minimum is the global minimum, so gradient descent can't get stuck in a bad valley — convergence is guaranteed",
+        "It requires no learning rate",
+        "Its gradient is always zero",
+      ],
+      answer: 1,
+      explanation: "Deep-learning losses are non-convex, so good solutions come from initialization/normalization/scale, not a guarantee.",
+    },
+  ]}
+/>

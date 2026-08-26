@@ -1,0 +1,244 @@
+## Intuitive explanation
+
+Planning is **search over a graph of states**. Whether an agent is finding a route, decomposing a task
+([[s4-m3-l1]]), or deciding the best action under uncertainty ([[s4-m2-l1]]), the underlying math is the
+same: states are **nodes**, actions are **edges**, and "make a plan" means "find a good path through the
+graph." This lesson gives you the two mathematical tools that cover most of agent planning:
+
+- **Graph search** — systematically exploring nodes to find a path to a goal. Breadth-first search (BFS)
+  finds the *shortest* (fewest-edge) path; its cost scales with the size of the graph, which is why
+  understanding search **complexity** tells you when brute-force planning is feasible and when you need
+  heuristics ([[s4-m1-l1]]).
+- **The Bellman equation** — the recursive definition of the *value* of a state in a sequential decision
+  problem (an MDP): a state is worth its immediate reward plus the discounted value of where it leads.
+  This one equation is the foundation of value iteration, Q-learning, and all of reinforcement learning
+  ([[s4-m2-l1]], [[s11-m1-l1]]).
+
+## Technical deep dive
+
+**Graphs and search.** A graph $G=(V,E)$ has nodes $V$ and edges $E$. **BFS** explores level by level
+from the start using a FIFO queue, marking nodes seen; the first time it reaches the goal it has found a
+path with the fewest edges (optimal for unweighted graphs). Its time complexity is $O(|V|+|E|)$ — every
+node and edge visited once. The key scaling fact: with branching factor $b$ and solution depth $d$, the
+number of nodes is $O(b^d)$ — **exponential in depth**. That exponential is *why* uninformed search
+doesn't scale and why A\* adds an admissible heuristic to prune ([[s4-m1-l1]]); it's the same
+combinatorial explosion behind long-horizon planning difficulty ([[s3-m3-l2]]).
+
+**MDPs and the Bellman equation.** A Markov Decision Process adds rewards and (possibly stochastic)
+transitions to the graph: states $s$, actions $a$, transition $P(s'\mid s,a)$, reward $r$, discount
+$\gamma\in[0,1)$. The **value** $V^\pi(s)$ of a state under policy $\pi$ satisfies the **Bellman
+equation**
+$$ V^\pi(s)=\sum_a \pi(a\mid s)\sum_{s'}P(s'\mid s,a)\big[r(s,a,s')+\gamma V^\pi(s')\big], $$
+and the **optimal** value satisfies the Bellman *optimality* equation with a $\max_a$ in place of the
+policy average. Read it plainly: *a state's value is the immediate reward plus the discounted value of
+the next state*. It's recursive (value defined in terms of value), and **value iteration** solves it by
+repeatedly applying the right-hand side as an update until the values stop changing — a fixed-point
+iteration guaranteed to converge because the discounted Bellman operator is a contraction ([[math-l5]]
+relatives).
+
+<Callout variant="key" title="Search is paths through a graph; value is the Bellman recursion">
+Agent planning reduces to two things: searching a graph of states for a good path (BFS finds the
+shortest, but cost is O(b^d) — exponential in depth, which is why heuristics exist), and valuing states
+via the Bellman equation — a state is worth its immediate reward plus the discounted value of where it
+leads. Value iteration just applies that recursion until it converges. Together they underpin A*, MDPs,
+and all of reinforcement learning.
+</Callout>
+
+## Mathematical foundations
+
+**BFS optimality and cost.** BFS dequeues nodes in nondecreasing distance from the start, so the first
+expansion of the goal is via a shortest (fewest-edge) path; total work is $O(|V|+|E|)$. But a planning
+tree with branching factor $b$ has $\sum_{k=0}^{d}b^k=\frac{b^{d+1}-1}{b-1}=O(b^d)$ nodes to depth $d$ —
+exponential, the formal statement of why exhaustive planning is infeasible beyond shallow depth.
+
+**Bellman as a fixed point.** Consider a 3-state chain $s_0\to s_1\to s_2$ where $s_2$ is terminal with
+reward $1$, the only action moves right, and $\gamma=0.9$. The Bellman equations are
+$V(s_2)=1$, $V(s_1)=0+\gamma V(s_2)$, $V(s_0)=0+\gamma V(s_1)$, giving
+$V(s_2)=1,\ V(s_1)=0.9,\ V(s_0)=0.81$. Value iteration reaches this by sweeping the update
+$V(s)\leftarrow r(s)+\gamma V(\text{next})$ until stable. The values decay geometrically with distance
+to reward — the discount $\gamma$ encoding "sooner is better," exactly as in the RL return of
+[[s11-m1-l1]]. Convergence is guaranteed because the discounted Bellman operator $T$ is a
+$\gamma$-contraction in the max-norm: $\lVert TV-TV'\rVert_\infty\le\gamma\lVert V-V'\rVert_\infty$, so
+by the Banach fixed-point theorem iterating $T$ converges to the unique $V^\star$ at a geometric rate —
+the theoretical guarantee under all of value iteration.
+
+## Hands-on implementation
+
+Both tools: BFS finding the shortest path through a small graph, then value iteration solving the Bellman
+equation on a 3-state chain MDP (values $0.81, 0.9, 1.0$) and confirming the Bellman equation holds at
+the fixed point.
+
+<CodeTutorial
+  title="BFS shortest path + value iteration on an MDP"
+  exerciseId="search-bellman"
+  language="python"
+  setup={`# No dependencies. Graph search and the Bellman recursion side by side.`}
+  starter={`from collections import deque
+
+graph = {"A": ["B", "C"], "B": ["D"], "C": ["D", "E"], "D": ["F"], "E": ["F"], "F": []}
+
+def bfs(graph, start, goal):
+    frontier = deque([(start, [start])])
+    seen = {start}
+    # TODO: pop (node, path); if node == goal return path; else enqueue unseen
+    #   neighbors with the extended path. Return None if unreachable.
+    raise NotImplementedError
+
+print("BFS shortest path A->F:", bfs(graph, "A", "F"))
+
+states = [0, 1, 2]
+gamma = 0.9
+
+def reward(s):
+    return 1.0 if s == 2 else 0.0
+
+def step(s):
+    return min(s + 1, 2)
+
+V = {s: 0.0 for s in states}
+for sweep in range(20):
+    newV = {}
+    for s in states:
+        if s == 2:
+            newV[s] = reward(s)
+        else:
+            newV[s] = reward(s) + gamma * V[step(s)]   # Bellman backup
+        V = {**V, **newV}
+
+print("V* (value function):", {s: round(V[s], 4) for s in states})
+lhs = V[0]
+rhs = reward(0) + gamma * V[step(0)]
+print("Bellman holds at s0:", abs(lhs - rhs) < 1e-9)
+print("optimal policy: go right from s0 and s1 (reach reward in 2 steps)")`}
+  solution={`from collections import deque
+
+graph = {"A": ["B", "C"], "B": ["D"], "C": ["D", "E"], "D": ["F"], "E": ["F"], "F": []}
+
+def bfs(graph, start, goal):
+    frontier = deque([(start, [start])])
+    seen = {start}
+    while frontier:
+        node, path = frontier.popleft()
+        if node == goal:
+            return path
+        for nxt in graph[node]:
+            if nxt not in seen:
+                seen.add(nxt)
+                frontier.append((nxt, path + [nxt]))
+    return None
+
+print("BFS shortest path A->F:", bfs(graph, "A", "F"))
+
+states = [0, 1, 2]
+gamma = 0.9
+
+def reward(s):
+    return 1.0 if s == 2 else 0.0
+
+def step(s):
+    return min(s + 1, 2)
+
+V = {s: 0.0 for s in states}
+for sweep in range(20):
+    newV = {}
+    for s in states:
+        if s == 2:
+            newV[s] = reward(s)
+        else:
+            newV[s] = reward(s) + gamma * V[step(s)]
+        V = {**V, **newV}
+
+print("V* (value function):", {s: round(V[s], 4) for s in states})
+lhs = V[0]
+rhs = reward(0) + gamma * V[step(0)]
+print("Bellman holds at s0:", abs(lhs - rhs) < 1e-9)
+print("optimal policy: go right from s0 and s1 (reach reward in 2 steps)")`}
+  expectedOutput={`BFS shortest path A->F: ['A', 'B', 'D', 'F']
+V* (value function): {0: 0.81, 1: 0.9, 2: 1.0}
+Bellman holds at s0: True
+optimal policy: go right from s0 and s1 (reach reward in 2 steps)`}
+>
+BFS returns a fewest-edge path `A→B→D→F` (length 3; it explores level by level, so the first time it
+reaches F is optimal). Value iteration sweeps the Bellman backup until the values stabilize at
+`0.81, 0.9, 1.0` — each state worth the discounted value of reaching the reward, decaying by γ per step
+of distance. The fixed point satisfies the Bellman equation exactly, which is the guarantee all of
+value iteration and Q-learning rests on.
+</CodeTutorial>
+
+## Real-world applications
+
+This math is the planning layer of agents. Graph search powers route-finding, task-graph execution and
+topological ordering ([[s4-m3-l1]]), and informed search like A\* ([[s4-m1-l1]]); the $O(b^d)$ explosion
+is the quantitative reason agents decompose problems and use heuristics rather than brute-forcing a
+plan. The Bellman equation is the foundation of all value-based reinforcement learning — value iteration,
+Q-learning, and the modern RL that trains agentic/reasoning models ([[s11-m1-l1]]) all solve or
+approximate it, and the POMDP extension ([[s4-m2-l2]]) adds the belief-state tracking of [[math-l3]]. Even
+the discounted return-to-go that credits actions in policy-gradient RL ([[s11-m1-l1]]) is the Bellman
+recursion unrolled. Graphs and Bellman are, between them, most of the mathematics of sequential
+decision-making.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="book" title="Reinforcement Learning: An Introduction (Ch. 3–4)" source="Sutton & Barto" url="http://incompleteideas.net/book/the-book.html">
+    The canonical derivation of MDPs, the Bellman equations, and value iteration — the rigorous version
+    of the MDP half of this lesson.
+  </Resource>
+  <Resource kind="docs" title="Introduction to the A* Algorithm" source="Red Blob Games" url="https://www.redblobgames.com/pathfinding/a-star/introduction.html">
+    An interactive, visual explanation of graph search from BFS to A* — the search half of this lesson,
+    with the exponential-frontier intuition made concrete.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["States=nodes, actions=edges; BFS shortest but O(b^d).", "State Bellman in words: reward + discounted next value."]} solution={"Agent planning is search over a graph of states: states are nodes, actions are edges, and 'make a plan' is 'find a good path through the graph.' Two tools cover most of it. (1) Graph search: BFS explores level by level from the start using a FIFO queue, marking seen nodes, and the first time it reaches the goal it has a fewest-edge (shortest, for unweighted graphs) path; its time complexity is O(|V|+|E|). But a planning tree with branching factor b and solution depth d has Σ_{k=0}^d b^k = O(b^d) nodes — EXPONENTIAL in depth. That explosion is exactly why uninformed/brute-force search doesn't scale, why A* adds an admissible heuristic to prune, and why agents decompose long-horizon problems instead of searching them exhaustively. (2) The Bellman equation values states in an MDP (states, actions, transition P(s'|s,a), reward r, discount γ∈[0,1)): V^π(s) = Σ_a π(a|s) Σ_{s'} P(s'|s,a)[r + γV^π(s')], with a max_a instead of the policy-average for the optimal value. In words: a state's value is its immediate reward plus the discounted value of where it leads — a RECURSIVE definition (value in terms of value). Value iteration solves it by repeatedly applying the right-hand side as an update until the values stop changing (a fixed point), which converges because the discounted Bellman operator is a γ-contraction (Banach fixed-point theorem), giving a unique V* reached at a geometric rate. Together, graph search and the Bellman recursion underpin A*, MDPs, Q-learning, and all value-based reinforcement learning."}>
+Explain how planning reduces to graph search (what BFS guarantees and why its $O(b^d)$ cost motivates
+heuristics), and state the Bellman equation in words and what value iteration does with it.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["O(b^d) from Σ b^k; chain MDP values via V(s)=r+γV(next).", "Why does value iteration converge?"]} solution={"Search cost: a planning tree with branching factor b has Σ_{k=0}^d b^k = (b^{d+1} − 1)/(b − 1) = O(b^d) nodes down to depth d — exponential in depth. BFS visits each node and edge once, O(|V|+|E|), and because it dequeues nodes in nondecreasing distance from the start (FIFO), the first expansion of the goal is via a fewest-edge path (optimal for unweighted graphs). The O(b^d) blow-up is the formal reason exhaustive planning is infeasible beyond shallow depth and why admissible heuristics (A*) are needed to prune. Chain MDP: states s0→s1→s2, s2 terminal with reward 1, only action moves right, γ=0.9. Bellman equations: V(s2) = 1 (terminal); V(s1) = r(s1) + γV(s2) = 0 + 0.9·1 = 0.9; V(s0) = r(s0) + γV(s1) = 0 + 0.9·0.9 = 0.81. So V* = {s0: 0.81, s1: 0.9, s2: 1.0} — values decay geometrically by γ per step of distance to reward (sooner is worth more). Value iteration reaches this by repeatedly sweeping V(s) ← r(s) + γV(next) from any initialization until the values stop changing (the fixed point, where the Bellman equation holds exactly: V(s0) = 0 + 0.9·V(s1) = 0.81 ✓). Why it converges: the discounted Bellman optimality operator T satisfies ‖TV − TV'‖_∞ ≤ γ‖V − V'‖_∞ — it's a γ-contraction in the max-norm (0 ≤ γ < 1) — so by the Banach fixed-point theorem iterating T converges to the UNIQUE fixed point V* from any start, at a geometric rate γ^k. That contraction is the guarantee underlying all of value iteration and Q-learning."}>
+Derive the $O(b^d)$ search-tree size, compute the chain-MDP values for $\gamma=0.9$ via
+$V(s)=r+\gamma V(\text{next})$, and explain why value iteration converges (the contraction property).
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="math-l6-quiz"
+  questions={[
+    {
+      prompt: "BFS finds the shortest (fewest-edge) path because:",
+      options: [
+        "It uses a stack",
+        "It explores nodes in nondecreasing distance from the start (FIFO queue), so the goal is first reached via a fewest-edge path",
+        "It is random",
+        "It ignores the goal",
+      ],
+      answer: 1,
+      explanation: "Cost is O(|V|+|E|), but a search tree is O(b^d) — exponential in depth, which is why heuristics (A*) exist.",
+    },
+    {
+      prompt: "The Bellman equation V(s) = r + γ·V(next state) says:",
+      options: [
+        "A state's value is only its immediate reward",
+        "A state's value is its immediate reward plus the discounted value of where it leads — a recursive definition solved by value iteration",
+        "Value never depends on reward",
+        "The discount must be greater than 1",
+      ],
+      answer: 1,
+      explanation: "It's the foundation of value iteration, Q-learning, and all value-based RL; values decay by γ with distance to reward.",
+    },
+    {
+      prompt: "Value iteration is guaranteed to converge to the unique optimal values because:",
+      options: [
+        "The graph is always small",
+        "The discounted Bellman operator is a γ-contraction in the max-norm, so by the Banach fixed-point theorem iterating it converges geometrically",
+        "The reward is always 1",
+        "It uses gradient descent",
+      ],
+      answer: 1,
+      explanation: "0 ≤ γ < 1 makes the operator a contraction; the fixed point V* is unique and reached at rate γ^k.",
+    },
+  ]}
+/>

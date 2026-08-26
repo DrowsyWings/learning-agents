@@ -1,0 +1,221 @@
+## Intuitive explanation
+
+Training a model means **adjusting parameters to reduce a loss**, and to know *which way* to adjust them
+you need the **gradient** — the derivative of the loss with respect to every parameter. Backpropagation
+([[s1-m2-l2]]) computes these automatically, but it's not magic: it's the chain rule applied to a
+composition of vector/matrix functions. **Matrix calculus** is the small set of rules for differentiating
+those functions, and understanding it is what turns backprop from a black box into something you can
+reason about, debug, and extend.
+
+The single most important example is the **softmax Jacobian**. Softmax ([[s2-m1-l2]]) appears in every
+attention layer and every classification head, and because its output is a whole vector depending on a
+whole vector of inputs, its derivative isn't a single number — it's a **Jacobian matrix** $J_{ij}=\partial
+s_i/\partial z_j$. This one matrix captures a subtle, important fact: nudging *any* logit changes *all*
+the probabilities (they must keep summing to 1), so the derivatives are coupled. Derive it once and
+softmax's gradient behavior stops being surprising.
+
+## Technical deep dive
+
+**Gradients and Jacobians.** For a scalar function $f:\mathbb R^n\to\mathbb R$ (like a loss), the
+gradient $\nabla f$ is the vector of partials $\partial f/\partial x_i$ — it points in the direction of
+steepest increase, and gradient descent steps against it ([[math-l5]]). For a vector function
+$g:\mathbb R^n\to\mathbb R^m$ (like softmax or a layer), the derivative is the **Jacobian** $J\in\mathbb
+R^{m\times n}$ with $J_{ij}=\partial g_i/\partial x_j$. Backprop is the chain rule over these:
+$\frac{\partial L}{\partial z}=J^\top\frac{\partial L}{\partial s}$ — each layer multiplies the incoming
+gradient by its Jacobian (transposed), propagating it backward.
+
+**The softmax Jacobian.** With $s=\operatorname{softmax}(z)$, $s_i=\frac{e^{z_i}}{\sum_k e^{z_k}}$,
+differentiate: for $i=j$, $\partial s_i/\partial z_i=s_i(1-s_i)$; for $i\ne j$, $\partial s_i/\partial
+z_j=-s_is_j$. Compactly,
+$$ J=\operatorname{diag}(s)-ss^\top,\qquad J_{ij}=s_i(\delta_{ij}-s_j). $$
+Two facts fall out immediately. **Every row of $J$ sums to zero** — because the probabilities are
+constrained to sum to 1, any change redistributes mass rather than creating it. And when softmax is
+**saturated** (one $s_i\approx 1$, the rest $\approx 0$), $J\approx 0$: the derivatives vanish, which is
+the gradient-killing regime the $1/\sqrt d$ scaling of [[math-l1]] exists to avoid.
+
+**Why it's usually paired with cross-entropy.** When softmax feeds a cross-entropy loss ([[math-l4]]),
+the two Jacobians compose into a famously clean result: $\partial L/\partial z = s - y$ (predicted minus
+one-hot target). The messy $ss^\top$ term cancels — which is *why* softmax + cross-entropy is the default
+classification setup, and a nice example of matrix calculus explaining a design choice.
+
+<Callout variant="key" title="A vector function's derivative is a Jacobian; softmax's is diag(s) − ssᵀ">
+Backprop is the chain rule over Jacobians — each layer multiplies the gradient flowing back by its
+Jacobian. Softmax's Jacobian diag(s) − ssᵀ encodes that logits are coupled (every probability shifts when
+one logit moves, so rows sum to zero) and that a saturated softmax has near-zero gradient. Derive it once
+and you understand why training stalls on saturated outputs and why softmax pairs so cleanly with
+cross-entropy.
+</Callout>
+
+## Mathematical foundations
+
+Start from $s_i=e^{z_i}/Z$ with $Z=\sum_k e^{z_k}$. Then $\partial s_i/\partial z_j=\frac{\partial}{\partial
+z_j}\big(e^{z_i}Z^{-1}\big)=\delta_{ij}e^{z_i}Z^{-1}-e^{z_i}Z^{-2}e^{z_j}=\delta_{ij}s_i-s_is_j=s_i(\delta_{ij}-s_j)$,
+i.e. $J=\operatorname{diag}(s)-ss^\top$. Check the row-sum: $\sum_j J_{ij}=s_i\sum_j(\delta_{ij}-s_j)=s_i(1-\sum_j
+s_j)=s_i(1-1)=0$ — exactly the conservation-of-probability property. For $z=(2,1,0)$, softmax gives
+$s\approx(0.6652,0.2447,0.0900)$, and the Jacobian is the symmetric matrix $\operatorname{diag}(s)-ss^\top$
+with diagonal $s_i(1-s_i)$ and off-diagonals $-s_is_j$, e.g. $J_{11}=0.6652(1-0.6652)\approx0.2227$ and
+$J_{12}=-0.6652\cdot0.2447\approx-0.1628$. You can always validate an analytic Jacobian against a **finite
+-difference** approximation $\big(g(z+\epsilon e_j)-g(z)\big)/\epsilon$ — agreement to within $\sim10^{-5}$
+(for $\epsilon\approx10^{-6}$) is the standard "gradient check" that confirms a hand-derived or
+hand-coded gradient is correct, a technique worth knowing whenever you implement a custom layer.
+
+## Hands-on implementation
+
+Compute softmax and its analytic Jacobian $\operatorname{diag}(s)-ss^\top$, verify it against a finite
+-difference numerical Jacobian (the standard gradient check), and confirm each row sums to zero
+(conservation of probability).
+
+<CodeTutorial
+  title="The softmax Jacobian, verified by finite differences"
+  exerciseId="softmax-jacobian"
+  language="python"
+  setup={`# Requires numpy. Derive the gradient, then gradient-check it numerically.`}
+  starter={`import numpy as np
+
+def softmax(z):
+    z = z - z.max()
+    e = np.exp(z)
+    return e / e.sum()
+
+def softmax_jacobian(s):
+    # TODO: return diag(s) - outer(s, s)  (shape n x n).
+    raise NotImplementedError
+
+z = np.array([2.0, 1.0, 0.0])
+s = softmax(z)
+J = softmax_jacobian(s)
+print("softmax:", np.round(s, 4).tolist())
+print("Jacobian:")
+print(np.round(J, 4))
+
+def numeric_jacobian(f, z, eps=1e-6):
+    n = len(z)
+    out = f(z)
+    Jn = np.zeros((n, n))
+    for j in range(n):
+        dz = z.copy(); dz[j] += eps
+        Jn[:, j] = (f(dz) - out) / eps
+    return Jn
+
+Jn = numeric_jacobian(softmax, z)
+print("max |analytic - numeric|:", float(np.max(np.abs(J - Jn))) < 1e-5)
+print("row sums ~0:", np.round(J.sum(axis=1), 6).tolist())`}
+  solution={`import numpy as np
+
+def softmax(z):
+    z = z - z.max()
+    e = np.exp(z)
+    return e / e.sum()
+
+def softmax_jacobian(s):
+    return np.diag(s) - np.outer(s, s)
+
+z = np.array([2.0, 1.0, 0.0])
+s = softmax(z)
+J = softmax_jacobian(s)
+print("softmax:", np.round(s, 4).tolist())
+print("Jacobian:")
+print(np.round(J, 4))
+
+def numeric_jacobian(f, z, eps=1e-6):
+    n = len(z)
+    out = f(z)
+    Jn = np.zeros((n, n))
+    for j in range(n):
+        dz = z.copy(); dz[j] += eps
+        Jn[:, j] = (f(dz) - out) / eps
+    return Jn
+
+Jn = numeric_jacobian(softmax, z)
+print("max |analytic - numeric|:", float(np.max(np.abs(J - Jn))) < 1e-5)
+print("row sums ~0:", np.round(J.sum(axis=1), 6).tolist())`}
+  expectedOutput={`softmax: [0.6652, 0.2447, 0.09]
+Jacobian:
+[[ 0.2227 -0.1628 -0.0599]
+ [-0.1628  0.1848 -0.022 ]
+ [-0.0599 -0.022   0.0819]]
+max |analytic - numeric|: True
+row sums ~0: [0.0, 0.0, 0.0]`}
+>
+The analytic Jacobian `diag(s) − ssᵀ` matches the finite-difference approximation to within 1e-5 (the
+gradient check passes), confirming the derivation. The positive diagonal (a logit raises its own
+probability) and negative off-diagonals (it lowers the others) are the coupling, and each row sums to
+zero — probability is conserved. This is the exact matrix backprop multiplies through every softmax in
+the network.
+</CodeTutorial>
+
+## Real-world applications
+
+Matrix calculus is what every autodiff framework (PyTorch, JAX) implements under the hood: each
+operation ships with its Jacobian-vector product, and backprop chains them. You rarely write gradients by
+hand now, but you constantly *reason* with them — understanding the softmax Jacobian explains why
+saturated outputs stop learning (vanishing gradients), why the softmax + cross-entropy pair gives the
+clean $s-y$ gradient that makes classification training stable, why attention needs the $\sqrt d$ scale
+([[math-l1]]), and how to gradient-check a custom layer you implement. When a model won't train, "where is
+the gradient vanishing or exploding?" is the first question, and it's a matrix-calculus question.
+
+## External resources
+
+<ResourceList>
+  <Resource kind="paper" title="The Matrix Calculus You Need For Deep Learning" source="Parr & Howard, 2018 (arXiv)" url="https://arxiv.org/abs/1802.01528">
+    A from-scratch, ML-focused treatment of gradients, Jacobians, and the chain rule — exactly the
+    subset of matrix calculus used in backprop.
+  </Resource>
+  <Resource kind="docs" title="CS231n — Backprop & Gradients" source="Stanford CS231n" url="https://cs231n.github.io/optimization-2/">
+    Backpropagation as the chain rule over local Jacobians, including the softmax/cross-entropy gradient
+    and gradient checking.
+  </Resource>
+</ResourceList>
+
+## Exercises
+
+<Exercise kind="conceptual" difficulty="medium" required={true} hints={["Vector function → Jacobian; backprop multiplies by it.", "What do the row sums and saturation tell you?"]} solution={"For a scalar loss f:R^n→R the derivative is the GRADIENT ∇f (vector of partials, pointing uphill, descended against in training). For a vector function g:R^n→R^m (softmax, a layer) the derivative is the JACOBIAN J ∈ R^{m×n}, J_ij = ∂g_i/∂x_j. Backpropagation is the chain rule over these: each layer sends the incoming gradient backward by multiplying by its (transposed) Jacobian, ∂L/∂z = Jᵀ ∂L/∂s. The softmax Jacobian is J = diag(s) − ssᵀ, i.e. J_ij = s_i(δ_ij − s_j): positive on the diagonal s_i(1−s_i) (raising a logit raises its own probability) and negative off-diagonal −s_i s_j (it lowers the others). Two consequences: (1) every ROW SUMS TO ZERO, Σ_j J_ij = s_i(1 − Σ_j s_j) = 0, because probabilities must stay summed to 1 — any change redistributes mass, never creates it (coupling of the logits). (2) When softmax is SATURATED (one s_i ≈ 1, the rest ≈ 0), J ≈ 0, so gradients vanish and learning on that output stalls — this is the vanishing-gradient regime that the 1/√d attention scaling exists to avoid. Finally, softmax composed with cross-entropy has the clean combined gradient ∂L/∂z = s − y (prediction minus one-hot target): the ssᵀ term cancels, which is why softmax+cross-entropy is the standard, numerically stable classification setup."}>
+Explain the difference between a gradient and a Jacobian and how backprop uses them, then state the
+softmax Jacobian and what its zero row-sums and its behavior under saturation tell you.
+</Exercise>
+
+<Exercise kind="math" difficulty="hard" hints={["Differentiate s_i = e^{z_i}/Z via quotient rule.", "Show rows sum to zero; why gradient-check?"]} solution={"Derive from s_i = e^{z_i}/Z with Z = Σ_k e^{z_k}. ∂s_i/∂z_j = ∂/∂z_j (e^{z_i} Z^{-1}) = δ_ij e^{z_i} Z^{-1} + e^{z_i}·(−Z^{-2})·∂Z/∂z_j. Since ∂Z/∂z_j = e^{z_j}, this is δ_ij e^{z_i}/Z − e^{z_i}e^{z_j}/Z^2 = δ_ij s_i − s_i s_j = s_i(δ_ij − s_j). In matrix form J = diag(s) − ssᵀ. Row-sum: Σ_j J_ij = Σ_j s_i(δ_ij − s_j) = s_i(Σ_j δ_ij − Σ_j s_j) = s_i(1 − 1) = 0 — every row sums to zero, the conservation-of-probability property (a change in one logit redistributes probability among all classes, keeping the total at 1). Numeric example for z=(2,1,0): s ≈ (0.6652, 0.2447, 0.0900); J_11 = s_1(1−s_1) = 0.6652·0.3348 ≈ 0.2227; J_12 = −s_1 s_2 = −0.6652·0.2447 ≈ −0.1628; and so on, giving a symmetric matrix. Why gradient-check: an analytic Jacobian (hand-derived or hand-coded) can be validated against a finite-difference approximation [g(z + ε e_j) − g(z)]/ε, which approximates ∂g/∂z_j for small ε (≈1e-6); agreement to within ~1e-5 confirms the gradient is correct. This catches derivation/coding bugs whenever you implement a custom layer, before they silently break training."}>
+Derive the softmax Jacobian $J_{ij}=s_i(\delta_{ij}-s_j)$ from $s_i=e^{z_i}/Z$, prove that each row sums
+to zero, and explain what a finite-difference gradient check verifies and why.
+</Exercise>
+
+## Knowledge check
+
+<Quiz
+  id="math-l2-quiz"
+  questions={[
+    {
+      prompt: "The derivative of a vector function (like softmax) with respect to its vector input is:",
+      options: [
+        "A single scalar",
+        "A Jacobian matrix J with J_ij = ∂output_i/∂input_j, which backprop multiplies the gradient by",
+        "Always the identity matrix",
+        "Undefined",
+      ],
+      answer: 1,
+      explanation: "Backprop is the chain rule over Jacobians; each layer sends the gradient back by multiplying by its Jacobian.",
+    },
+    {
+      prompt: "The softmax Jacobian is J = diag(s) − ssᵀ. Each row sums to zero because:",
+      options: [
+        "The matrix is random",
+        "Probabilities must sum to 1, so changing one logit redistributes probability mass rather than creating it",
+        "s is always one-hot",
+        "The learning rate is small",
+      ],
+      answer: 1,
+      explanation: "Σ_j J_ij = s_i(1 − Σ_j s_j) = 0 — conservation of probability, the coupling of the logits.",
+    },
+    {
+      prompt: "A finite-difference gradient check (analytic vs (g(z+εe_j)−g(z))/ε) is used to:",
+      options: [
+        "Speed up training",
+        "Verify that a hand-derived or hand-coded gradient/Jacobian is correct — agreement to ~1e-5 confirms it",
+        "Replace backpropagation",
+        "Increase the learning rate",
+      ],
+      answer: 1,
+      explanation: "It's the standard sanity check when implementing a custom layer, catching derivation and coding bugs.",
+    },
+  ]}
+/>
